@@ -10,7 +10,6 @@
  */
 
 #include <linux/cache.h>
-#include <linux/kthread.h>
 #include <linux/spinlock.h>
 #include <linux/rtmutex.h>
 #include <linux/threads.h>
@@ -24,11 +23,7 @@
 /* Communicate arguments to a workqueue handler. */
 struct rcu_exp_work {
 	unsigned long rew_s;
-#ifdef CONFIG_RCU_EXP_KTHREAD
-	struct kthread_work rew_work;
-#else
 	struct work_struct rew_work;
-#endif /* CONFIG_RCU_EXP_KTHREAD */
 };
 
 /* RCU's kthread states for tracing. */
@@ -268,14 +263,9 @@ struct rcu_data {
 #define RCU_NOCB_WAKE		3
 #define RCU_NOCB_WAKE_FORCE	4
 
-#define RCU_JIFFIES_TILL_FIRST_FQS (1 + (HZ > 300) + (HZ > 500))
-					/* For jiffies_till_first_fqs: keep */
-					/*  1-tick (3.33ms) latency at HZ=300. */
-
 #define RCU_JIFFIES_TILL_FORCE_QS (1 + (HZ > 250) + (HZ > 500))
-					/* For jiffies_till_next_fqs: keep */
-					/*  2-tick (6.67ms) backoff at HZ=300 */
-					/*  to limit FQS kthread wakeups. */
+					/* For jiffies_till_first_fqs and */
+					/*  and jiffies_till_next_fqs. */
 
 #define RCU_JIFFIES_FQS_DIV	256	/* Very large systems need more */
 					/*  delay between bouts of */
@@ -445,7 +435,7 @@ static bool rcu_nocb_try_bypass(struct rcu_data *rdp, struct rcu_head *rhp,
 				bool lazy);
 static void __call_rcu_nocb_wake(struct rcu_data *rdp, bool was_empty,
 				 unsigned long flags);
-static int rcu_nocb_need_deferred_wakeup(struct rcu_data *rdp, int level);
+static int rcu_nocb_need_deferred_wakeup(struct rcu_data *rdp);
 static void do_nocb_deferred_wakeup(struct rcu_data *rdp);
 static void rcu_boot_init_nocb_percpu_data(struct rcu_data *rdp);
 static void rcu_spawn_cpu_nocb_kthread(int cpu);

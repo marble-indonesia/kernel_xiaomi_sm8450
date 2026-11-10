@@ -11,8 +11,11 @@ CONFIG_RCU_FAST_NO_HZ=y
 CONFIG_RCU_BOOST=y
 CONFIG_RCU_NOCB_CPU=y
 CONFIG_RCU_LAZY=y
+<<<<<<< HEAD
 CONFIG_RCU_LAZY_DEFAULT_OFF=y
 # CONFIG_RCU_TRACE is not set
+=======
+>>>>>>> b102ddeaefdca (BACKPORT: rcu: implement lazy callback batching to reduce idle wakeups from Linux 6.12)
 CONFIG_IKCONFIG=y
 CONFIG_IKCONFIG_PROC=y
 CONFIG_IKHEADERS=y
