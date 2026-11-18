@@ -136,7 +136,8 @@ void tcp_time_wait(struct sock *sk, int state, int timeo);
 #define TCP_DELACK_MIN	4U
 #define TCP_ATO_MIN	4U
 #endif
-#define TCP_RTO_MAX	((unsigned)(120*HZ))
+#define TCP_RTO_MAX_SEC	120
+#define TCP_RTO_MAX	((unsigned)(TCP_RTO_MAX_SEC*HZ))
 #define TCP_RTO_MIN	((unsigned)(HZ/5))
 #define TCP_TIMEOUT_MIN	(2U) /* Min timeout for TCP timers in jiffies */
 
@@ -147,7 +148,7 @@ void tcp_time_wait(struct sock *sk, int state, int timeo);
  * in __tcp_set_rto(). A larger sample could not raise the RTO, which
  * TCP_RTO_MAX bounds.
  */
-#define TCP_RTT_MAX_US	(120L * USEC_PER_SEC)
+#define TCP_RTT_MAX_US	(TCP_RTO_MAX_SEC * USEC_PER_SEC)
 
 #define TCP_TIMEOUT_INIT ((unsigned)(1*HZ))	/* RFC6298 2.1 initial RTO value	*/
 #define TCP_TIMEOUT_FALLBACK ((unsigned)(3*HZ))	/* RFC 1122 initial RTO value, now
