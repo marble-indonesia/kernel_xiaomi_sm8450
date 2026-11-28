@@ -41,7 +41,7 @@
 #define AEGIS_COLD_CALM			AEGIS_ONE
 #define AEGIS_RECOVERY_TIME_NS		(100ULL * NSEC_PER_MSEC)
 #define AEGIS_DEEP_AFFINITY_NS		(5000000000ULL)
-#define AEGIS_LONG_SLEEP_NS		(10ULL * NSEC_PER_MSEC)
+#define AEGIS_LONG_SLEEP_NS		(25ULL * NSEC_PER_MSEC)
 
 struct aegis_stats {
 	u64	selects;
@@ -174,11 +174,13 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		if (st->exit_latency_ns > (u64)latency_req)
 			continue;
 
-		pay = ((s64)d->debt[i] * charge_scale) >> AEGIS_SHIFT;
-		if (in_deep_affinity)
-			pay = min_t(s64, pay, (s64)st->target_residency_ns * 3 / 4);
-		else
-			pay = min_t(s64, pay, (s64)st->target_residency_ns);
+		if (in_deep_affinity) {
+			pay = (s64)st->target_residency_ns;
+		} else {
+			pay = ((s64)d->debt[i] * charge_scale) >> AEGIS_SHIFT;
+			pay = clamp_t(s64, pay, (s64)st->target_residency_ns,
+				      (s64)st->target_residency_ns * 3 / 2);
+		}
 
 		if ((s64)window_ns < pay)
 			continue;
@@ -187,18 +189,16 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		break;
 	}
 
-	if (!idx) {
-		d->stats.wfi_settle++;
-		d->stats.selects++;
-		*stop_tick = (window_ns >= (TICK_NSEC >> 1) || tick_nohz_tick_stopped());
-		return 0;
-	}
-
-	if ((drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP) ||
-	    window_ns >= TICK_NSEC || tick_nohz_tick_stopped()) {
-		*stop_tick = true;
-	} else {
+	/*
+	 * Keep the scheduler tick stopped unless the selected state polls or
+	 * the expected sleep window is shorter than one tick while the tick
+	 * is still running. Clearing *stop_tick blindly on shallow or
+	 * non-TIMER_STOP states wakes idle CPUs every HZ tick.
+	 */
+	if (((drv->states[idx].flags & CPUIDLE_FLAG_POLLING) ||
+	     window_ns < TICK_NSEC) && !tick_nohz_tick_stopped()) {
 		*stop_tick = false;
+
 		if (delta_tick <= 0) {
 			idx = 0;
 		} else {
@@ -207,13 +207,16 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 				idx--;
 				while (idx > 0 && (dev->states_usage[idx].disable ||
 				       (drv->states[idx].flags & CPUIDLE_FLAG_POLLING) ||
-				       (drv->states[idx].flags & CPUIDLE_FLAG_UNUSABLE)))
+				       (drv->states[idx].flags & CPUIDLE_FLAG_UNUSABLE) ||
+				       drv->states[idx].exit_latency_ns > (u64)latency_req))
 					idx--;
 			}
 		}
 	}
 
-	if (drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP)
+	if (!idx)
+		d->stats.wfi_settle++;
+	else if (drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP)
 		d->stats.deep_entries++;
 
 	d->stats.selects++;
@@ -247,7 +250,7 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 		if (drv->state_count > 1 &&
 		    measured >= (drv->states[1].target_residency_ns >> 1)) {
 			s64 d1 = d->debt[1];
-			s64 d1_lo = max_t(s64, (s64)drv->states[1].target_residency_ns * 3 / 4, 1);
+			s64 d1_lo = max_t(s64, (s64)drv->states[1].target_residency_ns, 1);
 			d->debt[1] = max_t(s64, d1 - (d1 >> AEGIS_DEBT_SHRINK_SHIFT), d1_lo);
 			d->calm = min_t(u32, d->calm + ((AEGIS_ONE - d->calm) >> 2), AEGIS_ONE);
 		}
@@ -258,8 +261,8 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 		return;
 
 	debt = d->debt[index];
-	lo = max_t(s64, (s64)drv->states[index].target_residency_ns * 3 / 4, 1);
-	hi = (s64)drv->states[index].target_residency_ns;
+	lo = max_t(s64, (s64)drv->states[index].target_residency_ns, 1);
+	hi = max_t(s64, (s64)drv->states[index].target_residency_ns * 3 / 2, lo);
 
 	if ((s64)measured >= debt) {
 		next = debt - (debt >> AEGIS_DEBT_SHRINK_SHIFT);
@@ -279,6 +282,8 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 	} else {
 		next = debt + (debt >> AEGIS_DEBT_GROW_SHIFT);
 		d->debt[index] = min_t(s64, next, hi);
+		if (d->debt[index] > lo && !d->last_miss_ns)
+			d->last_miss_ns = now_ns;
 		d->stats.misses++;
 	}
 }
