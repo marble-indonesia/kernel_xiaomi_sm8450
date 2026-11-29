@@ -209,6 +209,7 @@ struct tcp_sock {
 
 	u32	window_clamp;	/* Maximal window to advertise		*/
 	u32	rcv_ssthresh;	/* Current window clamp			*/
+	void *bbr_v3_state;
 
 	/* Information of the most recently (s)acked skb */
 	struct tcp_rack {
