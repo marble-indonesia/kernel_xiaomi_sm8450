@@ -2017,10 +2017,10 @@ continue_unlock:
 				goto write_node;
 
 			/* flush inline_data */
-			if (is_inline_node(page)) {
+			if (page_private_inline(page)) {
 				nid_t ino = ino_of_node(page);
 
-				clear_inline_node(page);
+				clear_page_private_inline(page);
 				unlock_page(page);
 				flush_inline_data(sbi, ino);
 				goto lock_node;
