@@ -212,7 +212,6 @@ static int snd_hwdep_dsp_load(struct snd_hwdep *hw,
 		return -ENXIO;
 	if (info->index >= 32)
 		return -EINVAL;
-	mutex_lock(&dsp_mutex);
 	/* check whether the dsp was already loaded */
 	if (hw->dsp_loaded & (1u << info->index))
 		return -EBUSY;
@@ -220,9 +219,7 @@ static int snd_hwdep_dsp_load(struct snd_hwdep *hw,
 	if (err < 0)
 		return err;
 	hw->dsp_loaded |= (1u << info->index);
-unlock:
-	mutex_unlock(&dsp_mutex);
-	return err;
+	return 0;
 }
 
 static int snd_hwdep_dsp_load_user(struct snd_hwdep *hw,

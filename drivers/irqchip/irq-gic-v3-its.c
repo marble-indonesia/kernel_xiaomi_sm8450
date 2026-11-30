@@ -5238,23 +5238,6 @@ int its_cpu_init(void)
 	return 0;
 }
 
-/* Mark all the BASER registers as invalid before they get reprogrammed */
-static int __init its_reset_one(struct resource *res)
-{
-	void __iomem *its_base;
-	int err, i;
-
-	its_base = its_map_one(res, &err);
-	if (!its_base)
-		return err;
-
-	for (i = 0; i < GITS_BASER_NR_REGS; i++)
-		gits_write_baser(0, its_base + GITS_BASER + (i << 3));
-
-	iounmap(its_base);
-	return 0;
-}
-
 static const struct of_device_id its_device_id[] = {
 	{	.compatible	= "arm,gic-v3-its",	},
 	{},

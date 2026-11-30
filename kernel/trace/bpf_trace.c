@@ -2253,3 +2253,5 @@ static int __init bpf_event_init(void)
 
 fs_initcall(bpf_event_init);
 #endif /* CONFIG_MODULES */
+
+bool __weak vorpal_is_gaming_mode(void) { return false; }

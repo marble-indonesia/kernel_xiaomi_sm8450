@@ -2311,7 +2311,7 @@ static void bbr_cong_control(struct sock *sk, const struct rate_sample *rs)
 }
 
 /* 5.10 has u32 (*min_tso_segs)(struct sock *sk); use mss_cache as hint. */
-static u32 bbr_min_tso_segs(struct sock *sk)
+static u32 bbr_min_tso_segs(struct sock *sk, unsigned int mss_now)
 {
 	if (unlikely(!bbr_priv(sk)))
 		return sock_net(sk)->ipv4.sysctl_tcp_min_tso_segs;
@@ -2330,7 +2330,7 @@ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
 	.undo_cwnd	= bbr_undo_cwnd,
 	.cwnd_event	= bbr_cwnd_event,
 	.ssthresh	= bbr_ssthresh,
-	.min_tso_segs	= bbr_min_tso_segs,
+	.tso_segs	= bbr_min_tso_segs,
 	.get_info	= bbr_get_info,
 	.set_state	= bbr_set_state,
 };

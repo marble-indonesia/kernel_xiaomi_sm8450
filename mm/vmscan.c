@@ -181,8 +181,6 @@ struct scan_control {
  */
 int vm_swappiness = 60;
 
-struct kcompress_t kcompress_data[MAX_NUMNODES];
-
 #define DEF_KSWAPD_THREADS_PER_NODE 1
 static int kswapd_threads = DEF_KSWAPD_THREADS_PER_NODE;
 static int __init kswapd_per_node_setup(char *str)
@@ -1580,6 +1578,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 	unsigned int nr_reclaimed;
 	struct page *page, *next;
 	LIST_HEAD(clean_pages);
+	unsigned int noreclaim_flag;
 
 	list_for_each_entry_safe(page, next, page_list, lru) {
 		if (page_is_file_lru(page) && !PageDirty(page) &&
@@ -1589,8 +1588,16 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 		}
 	}
 
+	/*
+	 * We should be safe here since we are only dealing with file pages and
+	 * we are not kswapd and therefore cannot write dirty file pages. But
+	 * call memalloc_noreclaim_save() anyway, just in case these conditions
+	 * change in the future.
+	 */
+	noreclaim_flag = memalloc_noreclaim_save();
 	nr_reclaimed = shrink_page_list(&clean_pages, zone->zone_pgdat, &sc,
 					&stat, true);
+	memalloc_noreclaim_restore(noreclaim_flag);
 	list_splice(&clean_pages, page_list);
 	mod_node_page_state(zone->zone_pgdat, NR_ISOLATED_FILE,
 			    -(long)nr_reclaimed);
@@ -2201,6 +2208,7 @@ unsigned long reclaim_pages(struct list_head *page_list)
 	LIST_HEAD(node_page_list);
 	struct reclaim_stat dummy_stat;
 	struct page *page;
+	unsigned int noreclaim_flag;
 	struct scan_control sc = {
 		.gfp_mask = GFP_KERNEL,
 		.priority = DEF_PRIORITY,
@@ -2208,6 +2216,8 @@ unsigned long reclaim_pages(struct list_head *page_list)
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
+
+	noreclaim_flag = memalloc_noreclaim_save();
 
 	while (!list_empty(page_list)) {
 		page = lru_to_page(page_list);
@@ -2244,6 +2254,8 @@ unsigned long reclaim_pages(struct list_head *page_list)
 			putback_lru_page(page);
 		}
 	}
+
+	memalloc_noreclaim_restore(noreclaim_flag);
 
 	return nr_reclaimed;
 }
@@ -2546,53 +2558,9 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long nr_reclaimed = 0;
 	unsigned long nr_to_reclaim = sc->nr_to_reclaim;
 	bool proportional_reclaim;
-	bool saved_clean_min = sc->clean_below_min;
-	bool saved_anon_min = sc->anon_below_min;
 	struct blk_plug plug;
 
 	get_scan_count(lruvec, sc, nr);
-
-	/*
-	 * OOM escape: the le9uo hard watermarks (anon_below_min /
-	 * clean_below_min) zero the scan target in get_scan_count() when
-	 * their LRU is under its floor. If that leaves every evictable
-	 * LRU at zero, nothing is reclaimed this pass, priority lowers
-	 * one notch and the next pass reads the same watermarks and
-	 * zeroes again -- the loop burns out and OOM is the only exit.
-	 *
-	 * Only the *all-zero* case is a real deadlock. When refilling, we must
-	 * also drop the below_min gates for this pass so shrink_page_list()
-	 * does not bounce all isolated pages back to keep_locked.
-	 */
-	{
-		bool all_zero = true;
-
-		for_each_evictable_lru(lru) {
-			if (nr[lru]) {
-				all_zero = false;
-				break;
-			}
-		}
-		if (all_zero) {
-			struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-			bool can_swap = sc->may_swap &&
-					mem_cgroup_get_nr_swap_pages(memcg) > 0;
-
-			for_each_evictable_lru(lru) {
-				unsigned long size;
-
-				if (!is_file_lru(lru) && !can_swap)
-					continue;
-				size = lruvec_lru_size(lruvec, lru,
-						       sc->reclaim_idx);
-				if (size)
-					nr[lru] = max(1UL, size >> sc->priority);
-			}
-			sc->clean_below_min = 0;
-			if (can_swap)
-				sc->anon_below_min = 0;
-		}
-	}
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
@@ -2682,8 +2650,6 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		nr[lru] -= min(nr[lru], nr_scanned);
 	}
 	blk_finish_plug(&plug);
-	sc->clean_below_min = saved_clean_min;
-	sc->anon_below_min = saved_anon_min;
 	sc->nr_reclaimed += nr_reclaimed;
 
 	/*
@@ -2837,15 +2803,6 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	unsigned long file;
 
 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
-
-	/*
-	 * Set the le9uo workingset-protection floors before any LRU is
-	 * scanned.  prepare_workingset_protection() sets sc->anon_below_min
-	 * and sc->clean_below_min which get_scan_count() reads to zero
-	 * targets; it must run before shrink_node_memcgs() so the OOM
-	 * escape in shrink_lruvec() can actually see a zeroed target.
-	 */
-	prepare_workingset_protection(pgdat, sc);
 
 again:
 	memset(&sc->nr, 0, sizeof(sc->nr));
@@ -3314,6 +3271,16 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
 	return wmark_ok;
 }
 
+static __always_inline bool task_is_critical(void)
+{
+	char comm[TASK_COMM_LEN];
+	get_task_comm(comm, current);
+
+	return !strncmp(comm, "surfaceflinger", TASK_COMM_LEN) ||
+	       !strncmp(comm, "system_server", TASK_COMM_LEN) ||
+	       !strncmp(comm, "cameraserver", TASK_COMM_LEN);
+}
+
 /*
  * Throttle direct reclaimers if backing storage is backed by the network
  * and the PFMEMALLOC reserve for the preferred node is getting dangerously
@@ -3375,6 +3342,9 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 
 	/* If no zone was usable by the allocation flags then do not throttle */
 	if (!pgdat)
+		goto out;
+
+	if (task_is_critical())
 		goto out;
 
 	/* Account for the throttling */
