@@ -1887,19 +1887,19 @@ void sock_init_data(struct socket *sock, struct sock *sk);
 /*
  * Socket reference counting postulates.
  *
- * Each user of socket SHOULD hold a reference count.
- * Each access point to socket (an hash table bucket, reference from a list,
+ * * Each user of socket SHOULD hold a reference count.
+ * * Each access point to socket (an hash table bucket, reference from a list,
  *   running timer, skb in flight MUST hold a reference count.
- * When reference count hits 0, it means it will never increase back.
- * When reference count hits 0, it means that no references from
+ * * When reference count hits 0, it means it will never increase back.
+ * * When reference count hits 0, it means that no references from
  *   outside exist to this socket and current process on current CPU
  *   is last user and may/should destroy this socket.
- * sk_free is called from any context: process, BH, IRQ. When
+ * * sk_free is called from any context: process, BH, IRQ. When
  *   it is called, socket has no references from outside -> sk_free
  *   may release descendant resources allocated by the socket, but
  *   to the time when it is called, socket is NOT referenced by any
  *   hash tables, lists etc.
- * Packets, delivered from outside (from network or from another process)
+ * * Packets, delivered from outside (from network or from another process)
  *   and enqueued on receive/error queues SHOULD NOT grab reference count,
  *   when they sit in queue. Otherwise, packets will leak to hole, when
  *   socket is looked up by one cpu and unhasing is made by another CPU.
@@ -2085,16 +2085,17 @@ sk_dst_get(struct sock *sk)
 
 static inline void __dst_negative_advice(struct sock *sk)
 {
-	struct dst_entry *ndst, *dst = __sk_dst_get(sk);
+	/* *** ANDROID FIXUP ***
+	 * See b/343727534 for more details why this typedef is needed here.
+	 * *** ANDROID FIXUP ***
+	 */
+	android_dst_ops_negative_advice_new_t negative_advice;
+
+	struct dst_entry *dst = __sk_dst_get(sk);
 
 	if (dst && dst->ops->negative_advice) {
-		ndst = dst->ops->negative_advice(dst);
-
-		if (ndst != dst) {
-			rcu_assign_pointer(sk->sk_dst_cache, ndst);
-			sk_tx_queue_clear(sk);
-			WRITE_ONCE(sk->sk_dst_pending_confirm, 0);
-		}
+		negative_advice = (android_dst_ops_negative_advice_new_t)dst->ops->negative_advice;
+		negative_advice(sk, dst);
 	}
 }
 
@@ -2144,14 +2145,6 @@ struct dst_entry *__sk_dst_check(struct sock *sk, u32 cookie);
 
 struct dst_entry *sk_dst_check(struct sock *sk, u32 cookie);
 
-/* This helper checks if a socket is a full socket,
- * ie _not_ a timewait or request socket.
- */
-static inline bool sk_fullsock(const struct sock *sk)
-{
-	return (1 << sk->sk_state) & ~(TCPF_TIME_WAIT | TCPF_NEW_SYN_RECV);
-}
-
 static inline void sk_dst_confirm(struct sock *sk)
 {
 	if (!READ_ONCE(sk->sk_dst_pending_confirm))
@@ -2162,11 +2155,13 @@ static inline void sock_confirm_neigh(struct sk_buff *skb, struct neighbour *n)
 {
 	if (skb_get_dst_pending_confirm(skb)) {
 		struct sock *sk = skb->sk;
+		unsigned long now = jiffies;
 
-		if (sk && sk_fullsock(sk) &&
-		    READ_ONCE(sk->sk_dst_pending_confirm))
+		/* avoid dirtying neighbour */
+		if (READ_ONCE(n->confirmed) != now)
+			WRITE_ONCE(n->confirmed, now);
+		if (sk && READ_ONCE(sk->sk_dst_pending_confirm))
 			WRITE_ONCE(sk->sk_dst_pending_confirm, 0);
-		neigh_confirm(n);
 	}
 }
 
@@ -2736,6 +2731,14 @@ skb_sk_is_prefetched(struct sk_buff *skb)
 #else
 	return false;
 #endif /* CONFIG_INET */
+}
+
+/* This helper checks if a socket is a full socket,
+ * ie _not_ a timewait or request socket.
+ */
+static inline bool sk_fullsock(const struct sock *sk)
+{
+	return (1 << sk->sk_state) & ~(TCPF_TIME_WAIT | TCPF_NEW_SYN_RECV);
 }
 
 static inline bool
