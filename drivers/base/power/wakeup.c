@@ -926,18 +926,19 @@ void pm_wakeup_ws_event(struct wakeup_source *ws, unsigned int msec, bool hard)
 		goto unlock;
 	}
 
+#ifdef CONFIG_PM_AUTOSLEEP
 	/*
-	 * Calibrate transient network RX wakelock hold duration.
-	 * Incoming packet delivery to the networking stack completes in <1ms; holding the
-	 * wake lock for 200-500ms on high-frequency multicast/broadcast traffic prevents
-	 * the platform from entering deep sleep between packet bursts.
-	 * Clamping to 100ms guarantees complete socket buffer ingestion without drops,
-	 * while preventing back-to-back broadcast floods from keeping the SoC awake indefinitely.
+	 * During screen-off autosleep, cap transient network RX wakeup holds
+	 * (200-500ms by default in WLAN/data drivers) to 80ms: socket delivery
+	 * completes in <1ms, while avoiding broadcast/multicast chatter from
+	 * keeping the SoC awake indefinitely.
 	 */
-	if (strcmp(ws->name, "qcom_rx_wakelock") == 0 ||
-	    strcmp(ws->name, "rx_wakelock") == 0 ||
-	    strcmp(ws->name, "wlan_rx_wake") == 0)
-		msec = min(msec, 100U);
+	if (pm_autosleep_state() > PM_SUSPEND_ON && msec > 80U &&
+	    (!strcmp(ws->name, "qcom_rx_wakelock") ||
+	     !strcmp(ws->name, "rx_wakelock") ||
+	     !strcmp(ws->name, "wlan_rx_wake")))
+		msec = 80U;
+#endif
 
 	expires = jiffies + msecs_to_jiffies(msec);
 	if (!expires)
