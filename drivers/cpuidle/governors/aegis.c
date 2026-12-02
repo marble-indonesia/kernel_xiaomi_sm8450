@@ -121,6 +121,15 @@ static void aegis_decay_penalties(struct aegis_cpu_data *d,
 	d->irq_miss_streak = 0;
 }
 
+#define AEGIS_GAMING_MAX_LATENCY_NS	150000ULL
+
+extern bool vorpal_gaming_active(void) __weak;
+
+static bool aegis_gaming_active(void)
+{
+	return vorpal_gaming_active && vorpal_gaming_active();
+}
+
 static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 			bool *stop_tick)
 {
@@ -131,7 +140,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	u64 window_ns, eff_window_ns, now_ns;
 	int i, idx = 0;
 	s64 latency_req;
-	bool in_deep_affinity;
+	bool in_deep_affinity, gaming;
 
 	if (unlikely(!d->initialized || drv->state_count <= 1)) {
 		*stop_tick = false;
@@ -149,6 +158,9 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	latency_req = cpuidle_governor_latency_req(dev->cpu);
 	if (latency_req < 0)
 		latency_req = PM_QOS_LATENCY_ANY_NS;
+	gaming = aegis_gaming_active();
+	if (gaming && (u64)latency_req > AEGIS_GAMING_MAX_LATENCY_NS)
+		latency_req = AEGIS_GAMING_MAX_LATENCY_NS;
 
 	window_s64 = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
 	window_ns = window_s64 < 0 ? 0 : (u64)window_s64;
