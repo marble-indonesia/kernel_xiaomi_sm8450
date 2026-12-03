@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Vorpal CPUFreq Governor v2.3 — Heterogeneous multi-core governor for Linux.
+ * Vorpal CPUFreq Governor v2.4 — Heterogeneous multi-core governor for Linux.
  *
  * Designed for asymmetric DynamIQ and big.LITTLE topologies with dual operating
  * profiles configurable via sysfs:
  *   - Daily (gaming_mode=0): Energy-oriented pacing with autonomous cluster
  *     parking, dormant idle scaling, and PM notifier integration.
  *   - Gaming (gaming_mode=1): Multi-threaded capacity tracking, burst-to-sustained
- *     OPP regulation, inter-frame valley stabilization, and proactive thermal
- *     headroom management.
+ *     OPP regulation, inter-frame valley stabilization, Energy Model efficiency-knee
+ *     calibration, and proactive thermal headroom management.
  *
  * Author: Templar Dev (Steambot12)
  */
@@ -41,6 +41,7 @@
 #include <linux/atomic.h>
 #include <linux/list.h>
 #include <linux/suspend.h>
+#include <linux/energy_model.h>
 #ifdef CONFIG_INPUT
 #include <linux/input.h>
 #endif
@@ -50,7 +51,7 @@
 
 /* Sched-core helpers and metadata */
 #define CPUFREQ_VORPAL_NAME	"vorpal"
-#define CPUFREQ_VORPAL_VERSION	"2.3"
+#define CPUFREQ_VORPAL_VERSION	"2.4"
 #define CPUFREQ_VORPAL_AUTHOR	"Templar Dev"
 
 #ifndef SCHED_FLAG_SUGOV
@@ -78,8 +79,9 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 /* Tunable constants & architectural defaults */
 
 /* Cluster capacity thresholds (normalized to 1024) */
-#define RFX_LITTLE_CAP_THRESHOLD	614
+#define RFX_LITTLE_CAP_THRESHOLD	700
 #define RFX_PRIME_CAP_THRESHOLD		1000
+#define RFX_MAX_BIG_POLICIES		4
 
 /* ---- Daily Profile Cadence (gaming_mode=0) ---- */
 #define RFX_LITTLE_RATE_US		2000
@@ -99,7 +101,7 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 
 /* Daily cluster caps & sustained-load lift (% of effective ceiling) */
 #define RFX_D_LITTLE_CAP_PCT		62
-#define RFX_D_LITTLE_SUSTAINED_CAP_PCT	76
+#define RFX_D_LITTLE_SUSTAINED_CAP_PCT	78
 #define RFX_D_LITTLE_LIFT_PCT		55
 #define RFX_D_LITTLE_DROP_PCT		40
 
@@ -124,38 +126,38 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_D_BIG_MIN_SAMPLE_US		4000
 
 /* ---- Gaming Profile Cadence & Controls (gaming_mode=1) ---- */
-#define RFX_FAST_RATE_US		250
-#define RFX_GAMING_DOWN_US		3000
+#define RFX_FAST_RATE_US		1000
+#define RFX_GAMING_DOWN_US		6000
 #define RFX_GAMING_DOWN_PCT_PER_2MS	1
 #define RFX_G_DOWN_FAST_PCT_DEFAULT	2
-#define RFX_G_DOWN_FAST_MS_DEFAULT	80
-#define RFX_G_MIN_SAMPLE_US_DEFAULT	4000
+#define RFX_G_DOWN_FAST_MS_DEFAULT	50
+#define RFX_G_MIN_SAMPLE_US_DEFAULT	10000
 #define RFX_G_ENERGY_AWARE_DEFAULT	0
 
 /* Gaming floors (% of effective ceiling) */
 #define RFX_G_PRIME_FLOOR_PCT		38
 #define RFX_G_BIG_FLOOR_PCT		44
-#define RFX_G_LITTLE_FLOOR_PCT		30
-#define RFX_G_IDLE_FLOOR_PCT		28
+#define RFX_G_LITTLE_FLOOR_PCT		28
+#define RFX_G_IDLE_FLOOR_PCT		26
 #define RFX_G_WARMUP_FLOOR_PCT		68
 
 /* Gaming cluster caps (% of effective ceiling) */
-#define RFX_G_LITTLE_CAP_PCT		76
-#define RFX_G_PRIME_CAP_PCT		74
+#define RFX_G_LITTLE_CAP_PCT		78
+#define RFX_G_PRIME_CAP_PCT		76
 #define RFX_G_BIG_CAP_PCT		86
 
-/* Gaming burst caps (headroom for skill/crowd spikes without voltage-wall heat) */
-#define RFX_G_BIG_BURST_CAP_PCT		96
+/* Gaming burst caps (headroom for skill/crowd spikes when thermally cool) */
+#define RFX_G_BIG_BURST_CAP_PCT		95
 #define RFX_G_PRIME_BURST_CAP_PCT	88
 
 /* Gaming sustained thermal pacer */
-#define RFX_G_SUSTAINED_TRIGGER_PCT	50
-#define RFX_G_SUSTAINED_CLEAR_PCT	35
-#define RFX_G_SUSTAINED_WINDOW_MS	35
+#define RFX_G_SUSTAINED_TRIGGER_PCT	58
+#define RFX_G_SUSTAINED_CLEAR_PCT	40
+#define RFX_G_SUSTAINED_WINDOW_MS	120
 #define RFX_G_SUSTAINED_CLEAR_DWELL_MS	150
 
 /* Gaming thermal energy accumulator (leaky bucket) */
-#define RFX_G_THERMAL_ACCUM_PCT		65
+#define RFX_G_THERMAL_ACCUM_PCT		72
 #define RFX_G_THERMAL_ACC_MAX		2500000
 /* Progressive trim stage thresholds: lightest (0) ... deepest (3) */
 #define RFX_G_THERMAL_STAGE0_ACC	300000
@@ -164,29 +166,29 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_THERMAL_STAGE3_ACC	2000000
 
 /* Gaming feature defaults (calibrated for 1.0x unskewed PELT util) */
-#define RFX_G_HISPEED_PCT_DEFAULT	56
+#define RFX_G_HISPEED_PCT_DEFAULT	58
 #define RFX_G_GO_HISPEED_PCT_DEFAULT	74
-#define RFX_G_HISPEED_HOLD_US_DEFAULT	4000
-#define RFX_G_TOUCH_PCT_DEFAULT		58
-#define RFX_G_LITTLE_TOUCH_PCT_DEFAULT	48
-#define RFX_G_TOUCH_MS_DEFAULT		80
+#define RFX_G_HISPEED_HOLD_US_DEFAULT	6000
+#define RFX_G_TOUCH_PCT_DEFAULT		54
+#define RFX_G_LITTLE_TOUCH_PCT_DEFAULT	42
+#define RFX_G_TOUCH_MS_DEFAULT		90
 
 /* Gaming demand gate & idle latch */
-#define RFX_G_FLOOR_GATE_PCT		22
-#define RFX_G_FLOOR_GATE_EXIT_PCT	42
-#define RFX_G_GATE_DWELL_MS		250
-#define RFX_G_GATE_EXIT_DWELL_MS	50
+#define RFX_G_FLOOR_GATE_PCT		20
+#define RFX_G_FLOOR_GATE_EXIT_PCT	36
+#define RFX_G_GATE_DWELL_MS		200
+#define RFX_G_GATE_EXIT_DWELL_MS	40
 
 /* Gaming warmup & asset-load handling */
 #define RFX_WARMUP_RAMP_DOWN_MS		60
 #define RFX_WARMUP_REARM_RAMP_DOWN_MS	300
-#define RFX_GAMING_WARMUP_NS		(400 * NSEC_PER_MSEC)
-#define RFX_GAMING_WARMUP_MAX_NS	(2000 * NSEC_PER_MSEC)
-#define RFX_GAMING_WARMUP_TRIGGER_PCT	50
-#define RFX_GAMING_WARMUP_EXTEND_PCT	68
-#define RFX_GAMING_WARMUP_RELEASE_PCT	32
-#define RFX_GAMING_WARMUP_RELEASE_NS	(100 * NSEC_PER_MSEC)
-#define RFX_GAMING_WARMUP_HARD_CANCEL_PCT	86
+#define RFX_GAMING_WARMUP_NS		(250 * NSEC_PER_MSEC)
+#define RFX_GAMING_WARMUP_MAX_NS	(800 * NSEC_PER_MSEC)
+#define RFX_GAMING_WARMUP_TRIGGER_PCT	55
+#define RFX_GAMING_WARMUP_EXTEND_PCT	72
+#define RFX_GAMING_WARMUP_RELEASE_PCT	35
+#define RFX_GAMING_WARMUP_RELEASE_NS	(60 * NSEC_PER_MSEC)
+#define RFX_GAMING_WARMUP_HARD_CANCEL_PCT	90
 #define RFX_GAMING_WARMUP_HARD_CANCEL_EVALS	2
 #define RFX_GAMING_REARM_QUIET_NS	(3000 * NSEC_PER_MSEC)
 
@@ -196,24 +198,24 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_RISK_BOOST_NS		(120 * NSEC_PER_MSEC)
 #define RFX_G_DESCEND_DROP_PCT		15
 #define RFX_G_DESCEND_FROM_PCT		70
-#define RFX_G_DESCEND_HOLD_NS		(10 * NSEC_PER_MSEC)	/* EMA_MAX_STEPS * DECAY_PERIOD: one frame-gap damper */
+#define RFX_G_DESCEND_HOLD_NS		(16 * NSEC_PER_MSEC)	/* Bridges full 60fps frame valley */
 
 /* Gaming anti-spike render load band */
-#define RFX_G_STABILIZE_DEMAND_PCT	52
-#define RFX_G_STABILIZE_DWELL_NS	(35 * NSEC_PER_MSEC)
+#define RFX_G_STABILIZE_DEMAND_PCT	45
+#define RFX_G_STABILIZE_DWELL_NS	(45 * NSEC_PER_MSEC)
 
 /* Gaming thermal relief band */
 #define RFX_G_COOL_ENTER_PCT		80
-#define RFX_G_COOL_EXIT_PCT		85
-#define RFX_G_COOL_STEADY_FLOOR_PCT	36
+#define RFX_G_COOL_EXIT_PCT		86
+#define RFX_G_COOL_STEADY_FLOOR_PCT	34
 #define RFX_G_COOL_DEEP_PCT		60
-#define RFX_G_COOL_CAP_PCT		88
-#define RFX_G_COOL_PRIME_CAP_PCT	60
+#define RFX_G_COOL_CAP_PCT		86
+#define RFX_G_COOL_PRIME_CAP_PCT	58
 
 /*
  * Utilization EMA decay:
  * tau = DIVISOR * DECAY_PERIOD = 50ms (gaming). The gaming eval cadence is
- * 2ms, so 40 periods per step spans ~two 120fps frame gaps; inter-frame
+ * 1ms, so 40 periods per step spans ~two 120fps frame gaps; inter-frame
  * PELT troughs (8.3ms) therefore walk down a few decay steps instead of
  * collapsing the render floor, while real scene changes still settle in
  * ~40ms. Daily keeps its fast 16ms tau for snappy parking.
@@ -227,8 +229,8 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_HEADROOM_DAILY_HIGH		10
 #define RFX_HEADROOM_DAILY_GATE_LITTLE	15
 #define RFX_HEADROOM_DAILY_GATE_BIG	18
-#define RFX_HEADROOM_GAMING		14
-#define RFX_HEADROOM_GAMING_GATE	40
+#define RFX_HEADROOM_GAMING		16
+#define RFX_HEADROOM_GAMING_GATE	28
 #define RFX_SAT_TO_MAX_GAMING_PCT	90
 #define RFX_SAT_TO_MAX_DAILY_PCT	88
 
@@ -242,7 +244,10 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 /* Data structures & global state */
 
 static atomic_t rfx_gaming = ATOMIC_INIT(0);
-static atomic64_t rfx_big_high_demand_since = ATOMIC64_INIT(0);
+static DEFINE_MUTEX(rfx_mode_lock);
+static bool rfx_rcu_hurried;
+static atomic64_t rfx_big_sat_ts[RFX_MAX_BIG_POLICIES];
+static atomic_t rfx_big_slot_seq = ATOMIC_INIT(0);
 static atomic64_t rfx_input_ts = ATOMIC64_INIT(0);
 static atomic64_t rfx_tap_ts = ATOMIC64_INIT(0);
 
@@ -293,7 +298,8 @@ struct rfx_policy {
 
 	bool is_prime;
 	bool is_little;
-	bool gaming_attr;
+	int big_slot;
+	unsigned int em_eff_pct;
 
 	/* Warmup ramp tracking */
 	unsigned int warmup_ramp_pct;
@@ -469,7 +475,9 @@ static unsigned int rfx_thermal_headroom_pct(struct rfx_policy *p,
 		p->max_seen = pmax;
 	*baseline = p->max_seen ? p->max_seen : pol->cpuinfo.max_freq;
 
-	press = arch_scale_thermal_pressure(cpumask_first(pol->related_cpus));
+	press = arch_scale_thermal_pressure(!cpumask_empty(pol->cpus) ?
+					    cpumask_first(pol->cpus) :
+					    cpumask_first(pol->related_cpus));
 	if (max_cap) {
 		if (press >= max_cap)
 			press_pct = 0;
@@ -619,21 +627,98 @@ static unsigned long rfx_apply_headroom(unsigned long util, unsigned long max_ca
 		   max_cap);
 }
 
-static inline bool rfx_ts_active(atomic64_t *stamp, u64 time, unsigned int window_ms)
+static inline bool rfx_ts_active(atomic64_t *stamp, u64 mono_now,
+				 unsigned int window_ms)
 {
 	u64 ts = (u64)atomic64_read(stamp);
 
-	return ts && rfx_elapsed(time, ts) < (u64)window_ms * NSEC_PER_MSEC;
+	return ts && rfx_elapsed(mono_now, ts) < (u64)window_ms * NSEC_PER_MSEC;
 }
 
-static inline bool rfx_is_touch_active(u64 time, unsigned int window_ms)
+static inline bool rfx_is_touch_active(u64 mono_now, unsigned int window_ms)
 {
-	return rfx_ts_active(&rfx_input_ts, time, window_ms);
+	return rfx_ts_active(&rfx_input_ts, mono_now, window_ms);
 }
 
-static inline bool rfx_is_tap_active(u64 time, unsigned int window_ms)
+static inline bool rfx_is_tap_active(u64 mono_now, unsigned int window_ms)
 {
-	return rfx_ts_active(&rfx_tap_ts, time, window_ms);
+	return rfx_ts_active(&rfx_tap_ts, mono_now, window_ms);
+}
+
+static void rfx_reset_big_sat(void)
+{
+	int i;
+
+	for (i = 0; i < RFX_MAX_BIG_POLICIES; i++)
+		atomic64_set(&rfx_big_sat_ts[i], 0);
+}
+
+static bool rfx_any_big_saturated(u64 mono_now)
+{
+	int i;
+
+	for (i = 0; i < RFX_MAX_BIG_POLICIES; i++) {
+		u64 ts = (u64)atomic64_read(&rfx_big_sat_ts[i]);
+
+		if (ts && rfx_elapsed(mono_now, ts) >= (8 * NSEC_PER_MSEC))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Identify cluster efficiency knee from the Energy Model (cost = power * fmax / f).
+ * Returns calibrated sustained cap percentage (0 if EM is unavailable/unusable).
+ */
+static unsigned int rfx_em_eff_pct(const struct em_perf_domain *pd,
+				   unsigned int fmax_khz,
+				   bool little, bool prime)
+{
+	unsigned long min_cost = ULONG_MAX;
+	unsigned long knee_freq = 0;
+	int i, best_idx = 0;
+	unsigned int pct, lo, hi;
+
+	if (!pd || !pd->table || pd->nr_perf_states < 4 || !fmax_khz)
+		return 0;
+
+	for (i = 0; i < pd->nr_perf_states; i++) {
+		unsigned long c = pd->table[i].cost;
+		unsigned long f = pd->table[i].frequency;
+
+		if (!c || !f)
+			continue;
+		if (c < min_cost) {
+			min_cost = c;
+			best_idx = i;
+		}
+	}
+
+	if (min_cost == ULONG_MAX || !min_cost)
+		return 0;
+
+	for (i = best_idx; i < pd->nr_perf_states; i++) {
+		if ((u64)pd->table[i].cost * 100 <= (u64)min_cost * 175)
+			knee_freq = pd->table[i].frequency;
+		else
+			break;
+	}
+
+	if (!knee_freq)
+		return 0;
+
+	pct = (unsigned int)min_t(u64, (u64)knee_freq * 100 / fmax_khz, 100);
+	if (little) {
+		lo = 72;
+		hi = 82;
+	} else if (prime) {
+		lo = 72;
+		hi = 82;
+	} else {
+		lo = 78;
+		hi = 88;
+	}
+	return clamp(pct, lo, hi);
 }
 
 /* Frequency target decision logic */
@@ -783,74 +868,81 @@ static unsigned int rfx_stabilize_opp(struct rfx_policy *p, unsigned int freq,
  * thermal energy accumulation, and proactive cooling depth.
  */
 static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fceil,
+				      unsigned int fceil_pct,
 				      unsigned int demand_pct, unsigned int depth,
-				      u64 time)
+				      u64 time, u64 mono_now)
 {
-	if (p->is_little) {
-		unsigned int pct = RFX_G_LITTLE_CAP_PCT;
+	/*
+	 * Gate burst headroom on genuine hardware thermal headroom rather than
+	 * starving open-world combat via synthetic load-accumulator dwell.
+	 */
+	bool burst_cool = !p->thermal_cooling && fceil_pct >= 90;
 
-		if (demand_pct >= 82 && !p->thermal_cooling) {
-			pct = 88U;
-			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
-				pct -= 4U;
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
-				pct -= 2U;
+	if (p->is_little) {
+		unsigned int pct = p->em_eff_pct ? p->em_eff_pct : RFX_G_LITTLE_CAP_PCT;
+
+		if (burst_cool && demand_pct >= 80 &&
+		    p->thermal_energy_acc < RFX_G_THERMAL_STAGE2_ACC) {
+			pct = 84U;
 		} else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC) {
-			pct = max(pct - 8, 66U);
+			pct = max(pct > 4 ? pct - 4 : 0, 70U);
 		} else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC) {
-			pct = max(pct - 5, 69U);
+			pct = max(pct > 3 ? pct - 3 : 0, 72U);
 		} else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC) {
-			pct = max(pct - 3, 72U);
+			pct = max(pct > 2 ? pct - 2 : 0, 73U);
 		} else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC) {
-			pct = max(pct - 1, 74U);
+			pct = max(pct > 1 ? pct - 1 : 0, 74U);
 		}
 
 		return rfx_pct(fceil, pct);
 	} else if (p->is_prime) {
-		s64 big_high = atomic64_read(&rfx_big_high_demand_since);
-		bool tap_fast = rfx_is_tap_active(time, 60);
-		bool big_sat = (big_high && rfx_elapsed(time, (u64)big_high) >= (8 * NSEC_PER_MSEC));
+		bool tap_fast = rfx_is_tap_active(mono_now, 70);
+		bool touch_fast = rfx_is_touch_active(mono_now, RFX_G_TOUCH_MS_DEFAULT);
+		bool big_sat = rfx_any_big_saturated(mono_now);
 		bool prime_self_sustained = (p->sustained_high_since_ns &&
 			rfx_elapsed(time, p->sustained_high_since_ns) >= (5 * NSEC_PER_MSEC) &&
-			demand_pct >= 45);
-		bool prime_burst = (demand_pct >= (tap_fast ? 58 : 70) || big_sat) &&
-				   !p->thermal_cooling;
+			demand_pct >= 40);
+		bool prime_burst = burst_cool &&
+				   (p->thermal_energy_acc < RFX_G_THERMAL_STAGE3_ACC ||
+				    demand_pct >= 88) &&
+				   (demand_pct >= (tap_fast ? 58 : (touch_fast ? 62 : 68)) ||
+				    big_sat);
 		unsigned int base_pct;
 		unsigned int pct;
 		unsigned int pcap;
 
 		/*
-		 * Prime Core Rapid-Tap & Thermal Protection:
-		 * Hold brief idle/non-tap transients at 52% resting cap and
-		 * normal sustained work at the 74% IPC sweet spot; unlock
-		 * immediately on discrete button tap/press (>=35% demand) or
-		 * heavy load / Big saturation without inflating steady drag.
+		 * Keep Prime responsive during active touch panning and combat
+		 * without snapping down to a deep 54% cliff mid-frame, while
+		 * resting at 60% when idle and trimming high burst OPPs smoothly.
 		 */
 		if (!big_sat && !prime_self_sustained &&
-		    !(tap_fast && demand_pct >= 35) &&
-		    demand_pct < RFX_GAMING_WARMUP_TRIGGER_PCT) {
-			base_pct = 52U;
+		    !(touch_fast && demand_pct >= 28) &&
+		    demand_pct < 42) {
+			base_pct = 60U;
 		} else if (prime_burst) {
 			base_pct = RFX_G_PRIME_BURST_CAP_PCT;
 		} else {
-			base_pct = RFX_G_PRIME_CAP_PCT;
+			base_pct = p->em_eff_pct ? p->em_eff_pct : RFX_G_PRIME_CAP_PCT;
 		}
 		pct = base_pct;
 
 		if (prime_burst) {
-			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
-				pct -= 4U;
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
-				pct -= 2U;
-		} else if (pct > 52U) {
-			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
-				pct = max(pct - 7, 66U);
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
-				pct = max(pct - 5, 68U);
+			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
+				pct -= 3U;
 			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
-				pct = max(pct - 3, 70U);
+				pct -= 2U;
 			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
-				pct = max(pct - 1, 72U);
+				pct -= 1U;
+		} else if (pct > 60U) {
+			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
+				pct = max(pct > 4 ? pct - 4 : 0, 72U);
+			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
+				pct = max(pct > 3 ? pct - 3 : 0, 73U);
+			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
+				pct = max(pct > 2 ? pct - 2 : 0, 74U);
+			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
+				pct = max(pct > 1 ? pct - 1 : 0, 75U);
 		}
 
 		pcap = rfx_pct(fceil, pct);
@@ -864,47 +956,58 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fceil,
 	} else {
 		/*
 		 * Big cluster (primary render tier):
-		 * Hysteresis burst gate: arm burst (96% fceil) after >=74%
-		 * demand persists for >=4ms (or immediately >=62% during active
-		 * touch), and hold cleanly until demand drops below 66%.
+		 * Hysteresis burst gate unlocks 95% burst headroom cleanly for
+		 * heavy combat/camera movement while trimming prolonged thermal
+		 * saturation above stage 0 without starving active frames.
 		 */
 		unsigned int base_pct, pct, bcap;
-		bool tap_active = rfx_is_tap_active(time, 60);
+		bool tap_active = rfx_is_tap_active(mono_now, 70);
+		bool touch_active = rfx_is_touch_active(mono_now, RFX_G_TOUCH_MS_DEFAULT);
 		bool burst_allowed = false;
 
-		if (demand_pct >= 74) {
-			if (!p->burst_high_since_ns)
-				p->burst_high_since_ns = time;
-			if (tap_active ||
-			    rfx_elapsed(time, p->burst_high_since_ns) >= (4 * NSEC_PER_MSEC))
+		if (burst_cool &&
+		    (p->thermal_energy_acc < RFX_G_THERMAL_STAGE2_ACC ||
+		     demand_pct >= 88)) {
+			if (demand_pct >= 70) {
+				if (!p->burst_high_since_ns)
+					p->burst_high_since_ns = time;
+				if (tap_active || touch_active ||
+				    rfx_elapsed(time, p->burst_high_since_ns) >= (4 * NSEC_PER_MSEC))
+					burst_allowed = true;
+			} else if (tap_active && demand_pct >= 58) {
 				burst_allowed = true;
-		} else if (tap_active && demand_pct >= 62) {
-			burst_allowed = true;
-		} else if (demand_pct < 66) {
+			} else if (touch_active && demand_pct >= 62) {
+				burst_allowed = true;
+			} else if (demand_pct < 60) {
+				p->burst_high_since_ns = 0;
+			} else if (p->burst_high_since_ns &&
+				   rfx_elapsed(time, p->burst_high_since_ns) >= (4 * NSEC_PER_MSEC)) {
+				burst_allowed = true;
+			}
+		} else {
 			p->burst_high_since_ns = 0;
-		} else if (p->burst_high_since_ns &&
-			   rfx_elapsed(time, p->burst_high_since_ns) >= (4 * NSEC_PER_MSEC)) {
-			burst_allowed = true;
 		}
 
-		if (burst_allowed && !p->thermal_cooling) {
+		if (burst_allowed) {
 			pct = RFX_G_BIG_BURST_CAP_PCT;
-			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
-				pct -= 4U;
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
+			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
+				pct -= 3U;
+			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
 				pct -= 2U;
+			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
+				pct -= 1U;
 		} else {
-			base_pct = RFX_G_BIG_CAP_PCT;
+			base_pct = p->em_eff_pct ? p->em_eff_pct : RFX_G_BIG_CAP_PCT;
 			pct = base_pct;
 
 			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
-				pct = max(pct - 8, 78U);
+				pct = max(pct > 4 ? pct - 4 : 0, 76U);
 			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
-				pct = max(pct - 6, 80U);
+				pct = max(pct > 3 ? pct - 3 : 0, 77U);
 			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
-				pct = max(pct - 4, 82U);
+				pct = max(pct > 2 ? pct - 2 : 0, 78U);
 			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
-				pct = max(pct - 2, 84U);
+				pct = max(pct > 1 ? pct - 1 : 0, 80U);
 		}
 
 		bcap = rfx_pct(fceil, pct);
@@ -958,7 +1061,9 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		u64 down_step;
 		unsigned int down_pct;
 		bool hold;
-		bool touch_active = rfx_is_touch_active(time, RFX_G_TOUCH_MS_DEFAULT);
+		u64 mono_now = ktime_get_mono_fast_ns();
+		bool tap_active = rfx_is_tap_active(mono_now, 70);
+		bool touch_active = rfx_is_touch_active(mono_now, RFX_G_TOUCH_MS_DEFAULT);
 
 		/*
 		 * Leaky-bucket thermal energy accumulator:
@@ -1107,14 +1212,13 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		}
 
 		/* Calculate unified effective cluster cap across thermal and burst policies */
-		eff_cap = rfx_effective_cap(p, fceil, demand_pct, depth, time);
+		eff_cap = rfx_effective_cap(p, fceil, fceil_pct, demand_pct,
+					    depth, time, mono_now);
 
 		if (warmup_fl > eff_cap)
 			warmup_fl = eff_cap;
 		if (fl > eff_cap)
 			fl = eff_cap;
-		if (freq > eff_cap)
-			freq = eff_cap;
 		if (p->stabilize_freq > eff_cap)
 			p->stabilize_freq = eff_cap;
 
@@ -1130,7 +1234,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			down_slew_ns = min_t(u64, down_slew_ns, 20 * NSEC_PER_MSEC);
 
 			down_pct = RFX_GAMING_DOWN_PCT_PER_2MS;
-			if (p->next_freq > rfx_pct(fceil, RFX_G_BIG_CAP_PCT) ||
+			if (p->next_freq > rfx_pct(fceil, p->em_eff_pct ? p->em_eff_pct : RFX_G_BIG_CAP_PCT) ||
 			    (RFX_G_DOWN_FAST_MS_DEFAULT &&
 			     rfx_elapsed(time, p->last_upfreq_time) <
 				(u64)RFX_G_DOWN_FAST_MS_DEFAULT * NSEC_PER_MSEC))
@@ -1151,7 +1255,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 
 		warmup_ramp_pct = rfx_update_warmup_ramp(p, warmup_active, time);
 
-		if (touch_active) {
+		if (tap_active) {
 			p->gate_low_since_ns = 0;
 			p->floor_gated = false;
 			p->gate_exit_since_ns = 0;
@@ -1190,7 +1294,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		if (!p->thermal_cooling) {
 			unsigned int boost_fl = 0;
 
-			if (little && touch_active) {
+			if (little && (tap_active || touch_active)) {
 				boost_fl = rfx_pct(fceil, RFX_G_LITTLE_TOUCH_PCT_DEFAULT);
 			} else if (!little && !prime) {
 				if (RFX_G_HISPEED_PCT_DEFAULT) {
@@ -1202,7 +1306,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 						boost_fl = rfx_pct(fceil,
 								   RFX_G_HISPEED_PCT_DEFAULT);
 				}
-				if (touch_active)
+				if (tap_active || touch_active)
 					boost_fl = max(boost_fl,
 						rfx_pct(fceil, RFX_G_TOUCH_PCT_DEFAULT));
 			}
@@ -1222,7 +1326,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 				p->next_freq > (unsigned int)down_step) ?
 				max(p->next_freq - (unsigned int)down_step, eff_cap) : eff_cap;
 
-		p->stabilize_freq = min_t(unsigned int, p->stabilize_freq, eff_cap);
+		p->stabilize_freq = min_t(unsigned int, p->stabilize_freq, freq);
 	} else {
 		/* Daily profile */
 		unsigned int cap;
@@ -1298,14 +1402,15 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			if (idx_h >= 0 && idx_l >= 0) {
 				unsigned int cand_h = pol->freq_table[idx_h].frequency;
 				unsigned int cand_l = pol->freq_table[idx_l].frequency;
-				unsigned int max_under_pct = gaming ? 8 : 18;
+				unsigned int max_under_pct = gaming ? 8 : 12;
 
-				if (cand_h && cand_h < cand_l && freq >= cand_h &&
+				if (cand_h && cand_h >= fmin && cand_h < cand_l &&
+				    freq >= cand_h &&
 				    (freq - cand_h) * 100 / freq <= max_under_pct &&
 				    ((cand_l - freq) * 2 >= (cand_l - cand_h) ||
 				     (!gaming && (cand_l - freq) * 3 >= (cand_l - cand_h))))
-					return cand_h;
-				return cand_l;
+					return cpufreq_driver_resolve_freq(pol, cand_h);
+				return cpufreq_driver_resolve_freq(pol, cand_l);
 			}
 		}
 	}
@@ -1363,8 +1468,14 @@ static unsigned long rfx_iowait_apply(struct rfx_cpu *rfx_c, u64 time,
 	}
 	rfx_c->iowait_boost_pending = false;
 
-	/* In daily mode, restrict I/O boost to Little cores only to prevent waking Big/Prime */
-	if (!rfx_c->rfx_policy->is_little)
+	/*
+	 * In daily mode, restrict I/O boost to Little cores only to prevent waking Big/Prime.
+	 * In gaming_mode=1, allow I/O wait boost on Little and Big so open-world
+	 * asset/shader decompression does not stall on UFS/F2FS read completion.
+	 */
+	if (!rfx_gaming_enabled() && !rfx_c->rfx_policy->is_little)
+		return 0;
+	if (rfx_c->rfx_policy->is_prime)
 		return 0;
 
 	/* On active I/O boost, unpark Little cluster to service disk wait immediately */
@@ -1383,11 +1494,12 @@ static void rfx_get_util(struct rfx_cpu *rfx_c, unsigned long boost)
 	} else {
 		/*
 		 * Fallback for upstream / other trees without GKI helper exports:
-		 * map via standard exported schedutil_cpu_util().
+		 * use ENERGY_UTIL to avoid FREQUENCY_UTIL's RT-runnable fmax
+		 * shortcut; Vorpal applies its own headroom in rfx_apply_headroom().
 		 */
 		unsigned long max_cap = arch_scale_cpu_capacity(rfx_c->cpu);
 		unsigned long util = schedutil_cpu_util(rfx_c->cpu, 0, max_cap,
-							FREQUENCY_UTIL, NULL);
+							ENERGY_UTIL, NULL);
 
 		if (boost > util)
 			util = boost;
@@ -1422,11 +1534,12 @@ static inline void rfx_pol_up_delay(struct rfx_policy *p, bool gaming)
 {
 	if (gaming) {
 		/*
-		 * Commit upward OPP steps immediately in gaming so skill and
-		 * crowded-scene bursts track demand without staircase lag;
-		 * burst filters and directional EMA shape the ceiling/decay.
+		 * Fast-switch platforms commit upward OPP steps immediately;
+		 * slow-path platforms (e.g. ICC/RPMh or kthread DVFS) keep a
+		 * short 500us floor to prevent bus/kthread saturation.
 		 */
-		p->up_rate_delay_ns = 0;
+		p->up_rate_delay_ns = p->policy->fast_switch_enabled ?
+			0 : (500 * NSEC_PER_USEC);
 	} else {
 		p->up_rate_delay_ns = (s64)p->tunables->up_rate_limit_us * NSEC_PER_USEC;
 	}
@@ -1437,7 +1550,17 @@ static inline void rfx_set_eval_delay(struct rfx_policy *p, bool gaming)
 	s64 base;
 
 	if (gaming) {
-		WRITE_ONCE(p->freq_update_delay_ns, (s64)RFX_FAST_RATE_US * NSEC_PER_USEC);
+		s64 delay_ns = (s64)RFX_FAST_RATE_US * NSEC_PER_USEC;
+
+		if (!p->policy->fast_switch_enabled) {
+			s64 trans_ns = (s64)cpufreq_policy_transition_delay_us(p->policy) *
+				       NSEC_PER_USEC;
+
+			delay_ns = clamp_t(s64, trans_ns,
+					   2000 * NSEC_PER_USEC,
+					   4000 * NSEC_PER_USEC);
+		}
+		WRITE_ONCE(p->freq_update_delay_ns, delay_ns);
 		return;
 	}
 
@@ -1488,13 +1611,16 @@ static inline bool rfx_wake_urgent(struct rfx_policy *p, struct rfx_cpu *rfx_c,
 		   !READ_ONCE(p->parked)))
 		return false;
 
-	if (p->is_little && (flags & SCHED_CPUFREQ_IOWAIT))
-		return true;
-
-	cooldown_ns = p->policy->fast_switch_enabled ?
-		      (500 * NSEC_PER_USEC) : (1500 * NSEC_PER_USEC);
+	if (READ_ONCE(p->quiescent))
+		cooldown_ns = 2000 * NSEC_PER_USEC;
+	else
+		cooldown_ns = p->policy->fast_switch_enabled ?
+			      (1000 * NSEC_PER_USEC) : (1500 * NSEC_PER_USEC);
 	if (delta < cooldown_ns)
 		return false;
+
+	if (p->is_little && (flags & SCHED_CPUFREQ_IOWAIT))
+		return true;
 
 	max_cap = arch_scale_cpu_capacity(rfx_c->cpu);
 	if (!max_cap)
@@ -1504,7 +1630,7 @@ static inline bool rfx_wake_urgent(struct rfx_policy *p, struct rfx_cpu *rfx_c,
 		rfx_get_util_gki510(rfx_c->cpu, 0, &util, &bwmin);
 	} else {
 		util = schedutil_cpu_util(rfx_c->cpu, 0, max_cap,
-					  FREQUENCY_UTIL, NULL);
+					  ENERGY_UTIL, NULL);
 		bwmin = 0;
 	}
 
@@ -1522,11 +1648,21 @@ static inline bool rfx_wake_urgent(struct rfx_policy *p, struct rfx_cpu *rfx_c,
  * Lockless fast-path gate: skips acquiring update_lock on unneeded scheduler ticks.
  */
 static inline bool rfx_fast_should_update(struct rfx_policy *p, struct rfx_cpu *rfx_c,
-					  u64 time, unsigned int flags)
+					  u64 time, unsigned int flags, bool gaming)
 {
 	s64 delta;
 
+	if (unlikely(!p || !p->policy))
+		return false;
+	if (!cpufreq_this_cpu_can_update(p->policy))
+		return false;
+
 	if (unlikely(READ_ONCE(p->limits_changed) || READ_ONCE(p->need_freq_update)))
+		return true;
+
+	/* Never drop I/O-wait boost pulses inside the evaluation rate-limit window */
+	if ((flags & SCHED_CPUFREQ_IOWAIT) &&
+	    (gaming || p->is_little || !READ_ONCE(p->parked)))
 		return true;
 
 	delta = (s64)(time - READ_ONCE(p->last_eval_time));
@@ -1570,7 +1706,8 @@ static bool rfx_commit_freq(struct rfx_policy *p, u64 time, unsigned int next_fr
 	if (p->need_freq_update) {
 		p->need_freq_update = false;
 		ignore_rate_limit = true;
-		if (p->next_freq == next_freq)
+		if (p->next_freq == next_freq &&
+		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			return false;
 	} else if (p->next_freq == next_freq) {
 		return false;
@@ -1629,14 +1766,15 @@ static unsigned int rfx_next_freq(struct rfx_cpu *rfx_c, u64 time, bool gaming)
 		p->filt_util = rfx_ema(p->filt_util, max_util, time,
 				       &p->last_ema_ns, gaming);
 
-		if (gaming && !p->is_little && !p->is_prime) {
+		if (gaming && !p->is_little && !p->is_prime && p->big_slot >= 0) {
 			unsigned int cur_demand = (unsigned int)(p->filt_util * 100 / max_cap);
+			atomic64_t *slot = &rfx_big_sat_ts[p->big_slot];
 
-			if (cur_demand >= 78) {
-				if (!atomic64_read(&rfx_big_high_demand_since))
-					atomic64_set(&rfx_big_high_demand_since, (s64)time);
-			} else {
-				atomic64_set(&rfx_big_high_demand_since, 0);
+			if (cur_demand >= 74) {
+				if (!atomic64_read(slot))
+					atomic64_set(slot, (s64)ktime_get_mono_fast_ns());
+			} else if (cur_demand < 60) {
+				atomic64_set(slot, 0);
 			}
 		}
 
@@ -1741,6 +1879,7 @@ static unsigned int rfx_next_freq(struct rfx_cpu *rfx_c, u64 time, bool gaming)
 			}
 
 			if (p->parked) {
+				p->filt_util = min(p->filt_util, max_util);
 				p->little_cap_lifted = false;
 				p->big_cap_lifted = false;
 				p->down_rate_delay_ns = 0;
@@ -1764,12 +1903,12 @@ static void rfx_update(struct update_util_data *hook, u64 time,
 	bool do_deferred = false;
 
 	/* Lockless pre-check: skip spinlock if evaluation cadence has not elapsed */
-	if (!rfx_fast_should_update(p, rfx_c, time, flags))
+	if (!rfx_fast_should_update(p, rfx_c, time, flags, gaming))
 		return;
 
 	raw_spin_lock_irqsave(&p->update_lock, irqflags);
 
-	if (!gaming && (p->is_little || !p->parked))
+	if (gaming || p->is_little || !p->parked)
 		rfx_iowait_boost(rfx_c, time, flags);
 
 	rfx_c->last_update = time;
@@ -1940,11 +2079,14 @@ static void rfx_reset_all_policies(void)
 	list_for_each_entry(p, &rfx_policy_list, gov_node) {
 		raw_spin_lock_irqsave(&p->update_lock, pflags);
 		rfx_reset_policy_locked(p);
+		rfx_set_down_delay(p, false);
+		rfx_pol_up_delay(p, false);
+		rfx_set_eval_delay(p, false);
 		raw_spin_unlock_irqrestore(&p->update_lock, pflags);
 	}
 	spin_unlock_irqrestore(&rfx_policy_list_lock, flags);
 
-	atomic64_set(&rfx_big_high_demand_since, 0);
+	rfx_reset_big_sat();
 }
 
 static int rfx_pm_notifier(struct notifier_block *nb, unsigned long action,
@@ -1957,16 +2099,20 @@ static int rfx_pm_notifier(struct notifier_block *nb, unsigned long action,
 	case PM_SUSPEND_PREPARE:
 		spin_lock_irqsave(&rfx_policy_list_lock, flags);
 		list_for_each_entry(p, &rfx_policy_list, gov_node) {
+			unsigned int min_f;
+
 			raw_spin_lock_irqsave(&p->update_lock, pflags);
 			rfx_reset_policy_locked(p);
 			p->parked = true;
 			p->dormant = true;
-			p->next_freq = p->policy->min;
-			p->cached_raw_freq = p->policy->min;
-			p->pending_raw_freq = p->policy->min;
+			min_f = cpufreq_driver_resolve_freq(p->policy,
+							    p->policy->min);
+			p->next_freq = min_f;
+			p->cached_raw_freq = min_f;
+			p->pending_raw_freq = min_f;
 			WRITE_ONCE(p->need_freq_update, true);
 			if (p->policy->fast_switch_enabled) {
-				cpufreq_driver_fast_switch(p->policy, p->policy->min);
+				cpufreq_driver_fast_switch(p->policy, min_f);
 			} else if (!p->work_in_progress) {
 				p->work_in_progress = true;
 				irq_work_queue(&p->irq_work);
@@ -1974,24 +2120,31 @@ static int rfx_pm_notifier(struct notifier_block *nb, unsigned long action,
 			raw_spin_unlock_irqrestore(&p->update_lock, pflags);
 		}
 		spin_unlock_irqrestore(&rfx_policy_list_lock, flags);
+		rfx_reset_big_sat();
 		atomic64_set(&rfx_input_ts, 0);
 		atomic64_set(&rfx_tap_ts, 0);
 		break;
 	case PM_POST_SUSPEND:
 		spin_lock_irqsave(&rfx_policy_list_lock, flags);
 		list_for_each_entry(p, &rfx_policy_list, gov_node) {
+			bool gaming = rfx_gaming_enabled();
+
 			raw_spin_lock_irqsave(&p->update_lock, pflags);
 			rfx_reset_policy_locked(p);
-			if (rfx_gaming_enabled()) {
+			if (gaming) {
 				p->parked = false;
 				p->dormant = false;
 				p->gaming_warmup_pending = true;
 				p->warmup_pending_entry = true;
 			}
+			rfx_set_down_delay(p, gaming);
+			rfx_pol_up_delay(p, gaming);
+			rfx_set_eval_delay(p, gaming);
 			WRITE_ONCE(p->need_freq_update, true);
 			raw_spin_unlock_irqrestore(&p->update_lock, pflags);
 		}
 		spin_unlock_irqrestore(&rfx_policy_list_lock, flags);
+		rfx_reset_big_sat();
 		atomic64_set(&rfx_input_ts, 0);
 		atomic64_set(&rfx_tap_ts, 0);
 		break;
@@ -2016,9 +2169,14 @@ static ssize_t gaming_mode_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &val) || val > 1)
 		return -EINVAL;
 
+	mutex_lock(&rfx_mode_lock);
 	atomic_set(&rfx_gaming, val);
 
 	if (!val) {
+		if (rfx_rcu_hurried) {
+			rcu_async_relax();
+			rfx_rcu_hurried = false;
+		}
 		atomic64_set(&rfx_input_ts, 0);
 		atomic64_set(&rfx_tap_ts, 0);
 		rfx_reset_all_policies();
@@ -2026,6 +2184,11 @@ static ssize_t gaming_mode_store(struct gov_attr_set *attr_set,
 		struct rfx_policy *p;
 		unsigned long flags, pflags;
 
+		if (!rfx_rcu_hurried) {
+			rcu_async_hurry();
+			rfx_rcu_hurried = true;
+		}
+		rfx_reset_big_sat();
 		spin_lock_irqsave(&rfx_policy_list_lock, flags);
 		list_for_each_entry(p, &rfx_policy_list, gov_node) {
 			raw_spin_lock_irqsave(&p->update_lock, pflags);
@@ -2034,10 +2197,14 @@ static ssize_t gaming_mode_store(struct gov_attr_set *attr_set,
 			p->dormant = false;
 			p->gaming_warmup_pending = true;
 			p->warmup_pending_entry = true;
+			rfx_set_down_delay(p, true);
+			rfx_pol_up_delay(p, true);
+			rfx_set_eval_delay(p, true);
 			raw_spin_unlock_irqrestore(&p->update_lock, pflags);
 		}
 		spin_unlock_irqrestore(&rfx_policy_list_lock, flags);
 	}
+	mutex_unlock(&rfx_mode_lock);
 	return count;
 }
 static struct governor_attr gaming_mode = __ATTR_RW(gaming_mode);
@@ -2046,6 +2213,7 @@ static struct attribute *rfx_attrs[] = {
 	&rate_limit_us.attr,
 	&up_rate_limit_us.attr,
 	&down_rate_limit_us.attr,
+	&gaming_mode.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(rfx);
@@ -2060,27 +2228,6 @@ static struct kobj_type rfx_ktype = {
 	.sysfs_ops = &governor_sysfs_ops,
 	.release = rfx_tunables_free,
 };
-
-static void rfx_gaming_attr(struct rfx_policy *p, bool want)
-{
-	struct kobject *kobj = &p->tunables->attr_set.kobj;
-
-	if (want == p->gaming_attr)
-		return;
-	if (want) {
-		if (!sysfs_add_file_to_group(kobj, &gaming_mode.attr, NULL))
-			p->gaming_attr = true;
-	} else if (have_governor_per_policy()) {
-		sysfs_remove_file_from_group(kobj, &gaming_mode.attr, NULL);
-		p->gaming_attr = false;
-	}
-}
-
-static bool rfx_hosts_gaming_attr(struct cpufreq_policy *policy)
-{
-	return cpumask_test_cpu(cpumask_last(cpu_possible_mask),
-				policy->related_cpus);
-}
 
 /* Governor registration & init */
 
@@ -2211,6 +2358,8 @@ static int rfx_init(struct cpufreq_policy *policy)
 	max_cap = arch_scale_cpu_capacity(cpumask_first(policy->cpus));
 	p->is_prime = rfx_cap_is_prime(max_cap);
 	p->is_little = rfx_cap_is_little(max_cap);
+	p->big_slot = (!p->is_little && !p->is_prime) ?
+		      (atomic_fetch_inc(&rfx_big_slot_seq) % RFX_MAX_BIG_POLICIES) : -1;
 
 	mutex_lock(&rfx_global_tunables_lock);
 
@@ -2300,11 +2449,9 @@ static int rfx_start(struct cpufreq_policy *policy)
 	max_cap = arch_scale_cpu_capacity(cpumask_first(policy->cpus));
 	p->is_prime = rfx_cap_is_prime(max_cap);
 	p->is_little = rfx_cap_is_little(max_cap);
-	rfx_gaming_attr(p, rfx_hosts_gaming_attr(policy));
-
-	p->freq_update_delay_ns = (s64)p->tunables->rate_limit_us * NSEC_PER_USEC;
-	p->up_rate_delay_ns = (s64)p->tunables->up_rate_limit_us * NSEC_PER_USEC;
-	p->down_rate_delay_ns = (s64)p->tunables->down_rate_limit_us * NSEC_PER_USEC;
+	p->em_eff_pct = rfx_em_eff_pct(em_cpu_get(cpumask_first(policy->cpus)),
+				       policy->cpuinfo.max_freq,
+				       p->is_little, p->is_prime);
 
 	p->last_upfreq_time = now;
 	p->last_downfreq_time = now;
@@ -2318,12 +2465,17 @@ static int rfx_start(struct cpufreq_policy *policy)
 	p->next_freq = policy->cur > 0 ? policy->cur : policy->cpuinfo.min_freq;
 	p->cached_raw_freq = p->next_freq;
 	p->pending_raw_freq = p->next_freq;
+	if (p->big_slot >= 0)
+		atomic64_set(&rfx_big_sat_ts[p->big_slot], 0);
 	if (rfx_gaming_enabled()) {
 		p->parked = false;
 		p->dormant = false;
 		p->gaming_warmup_pending = true;
 		p->warmup_pending_entry = true;
 	}
+	rfx_set_down_delay(p, rfx_gaming_enabled());
+	rfx_pol_up_delay(p, rfx_gaming_enabled());
+	rfx_set_eval_delay(p, rfx_gaming_enabled());
 	WRITE_ONCE(p->need_freq_update, true);
 
 	spin_lock_irqsave(&rfx_policy_list_lock, flags);
@@ -2351,7 +2503,8 @@ static void rfx_stop(struct cpufreq_policy *policy)
 	unsigned long flags;
 	unsigned int cpu;
 
-	rfx_gaming_attr(p, false);
+	if (p->big_slot >= 0)
+		atomic64_set(&rfx_big_sat_ts[p->big_slot], 0);
 
 	for_each_cpu(cpu, policy->cpus)
 		cpufreq_remove_update_util_hook(cpu);
@@ -2598,6 +2751,26 @@ static void __init rfx_selfcheck(void)
 	rfx_warmup_rearm_quiet(&p, RFX_GAMING_WARMUP_TRIGGER_PCT - 1,
 			       t + RFX_GAMING_REARM_QUIET_NS);
 	WARN_ON(p.gaming_warmup_pending != true);
+
+	{
+		struct em_perf_state states[5] = {
+			{ .frequency = 1000000, .power = 100, .cost = 300 },
+			{ .frequency = 1500000, .power = 200, .cost = 400 },
+			{ .frequency = 2000000, .power = 320, .cost = 480 },
+			{ .frequency = 2400000, .power = 480, .cost = 600 },
+			{ .frequency = 2800000, .power = 980, .cost = 1050 },
+		};
+		struct em_perf_domain pd = {
+			.table = states,
+			.nr_perf_states = 5,
+		};
+
+		/* 300 * 1.75 = 525 -> knee at 2000000 / 2800000 = 71% -> clamped per tier */
+		WARN_ON(rfx_em_eff_pct(&pd, 2800000, false, false) != 78);
+		WARN_ON(rfx_em_eff_pct(&pd, 2800000, true, false) != 72);
+		WARN_ON(rfx_em_eff_pct(&pd, 2800000, false, true) != 72);
+		WARN_ON(rfx_em_eff_pct(NULL, 2800000, false, false) != 0);
+	}
 }
 
 #ifdef CONFIG_INPUT
@@ -2616,7 +2789,7 @@ static void rfx_input_event(struct input_handle *handle, unsigned int type,
 		    code == KEY_MUTE || code == KEY_VOLUMEDOWN ||
 		    code == KEY_VOLUMEUP)
 			return;
-		now = sched_clock();
+		now = ktime_get_mono_fast_ns();
 		atomic64_set(&rfx_input_ts, (s64)now);
 		if (value)
 			atomic64_set(&rfx_tap_ts, (s64)now);
@@ -2625,12 +2798,12 @@ static void rfx_input_event(struct input_handle *handle, unsigned int type,
 
 	if (type == EV_ABS) {
 		if (code == ABS_MT_TRACKING_ID && value >= 0) {
-			now = sched_clock();
+			now = ktime_get_mono_fast_ns();
 			atomic64_set(&rfx_input_ts, (s64)now);
 			atomic64_set(&rfx_tap_ts, (s64)now);
 		} else if (code == ABS_MT_POSITION_X ||
 			   code == ABS_MT_POSITION_Y) {
-			atomic64_set(&rfx_input_ts, (s64)sched_clock());
+			atomic64_set(&rfx_input_ts, (s64)ktime_get_mono_fast_ns());
 		}
 	}
 }
@@ -2797,6 +2970,12 @@ static int __init vorpal_gov_init(void)
 
 static void __exit vorpal_gov_exit(void)
 {
+	mutex_lock(&rfx_mode_lock);
+	if (rfx_rcu_hurried) {
+		rcu_async_relax();
+		rfx_rcu_hurried = false;
+	}
+	mutex_unlock(&rfx_mode_lock);
 	cpufreq_unregister_governor(&vorpal_gov);
 #ifdef CONFIG_INPUT
 	if (rfx_input_registered) {
@@ -2812,4 +2991,4 @@ module_exit(vorpal_gov_exit);
 
 MODULE_AUTHOR("Steambot12");
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Vorpal CPUFreq Governor v2.3");
+MODULE_DESCRIPTION("Vorpal CPUFreq Governor v2.4");
