@@ -2122,12 +2122,10 @@ static int rfx_pm_notifier(struct notifier_block *nb, unsigned long action,
 			p->cached_raw_freq = min_f;
 			p->pending_raw_freq = min_f;
 			WRITE_ONCE(p->need_freq_update, true);
-			if (p->policy->fast_switch_enabled) {
+			if (p->policy->fast_switch_enabled &&
+			    !cpumask_empty(p->policy->cpus) &&
+			    cpufreq_this_cpu_can_update(p->policy))
 				cpufreq_driver_fast_switch(p->policy, min_f);
-			} else if (!p->work_in_progress) {
-				p->work_in_progress = true;
-				irq_work_queue(&p->irq_work);
-			}
 			raw_spin_unlock_irqrestore(&p->update_lock, pflags);
 		}
 		spin_unlock_irqrestore(&rfx_policy_list_lock, flags);
