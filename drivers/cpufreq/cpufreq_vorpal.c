@@ -135,11 +135,11 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_ENERGY_AWARE_DEFAULT	0
 
 /* Gaming floors (% of effective ceiling) */
-#define RFX_G_PRIME_FLOOR_PCT		40
-#define RFX_G_BIG_FLOOR_PCT		52
-#define RFX_G_LITTLE_FLOOR_PCT		40
+#define RFX_G_PRIME_FLOOR_PCT		36
+#define RFX_G_BIG_FLOOR_PCT		46
+#define RFX_G_LITTLE_FLOOR_PCT		34
 #define RFX_G_IDLE_FLOOR_PCT		26
-#define RFX_G_WARMUP_FLOOR_PCT		72
+#define RFX_G_WARMUP_FLOOR_PCT		68
 
 /* Gaming cluster caps (% of effective ceiling) */
 #define RFX_G_LITTLE_CAP_PCT		78
@@ -157,7 +157,7 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_SUSTAINED_CLEAR_DWELL_MS	150
 
 /* Gaming thermal energy accumulator (leaky bucket) */
-#define RFX_G_THERMAL_ACCUM_PCT		78
+#define RFX_G_THERMAL_ACCUM_PCT		68
 #define RFX_G_THERMAL_ACC_MAX		2500000
 /* Progressive trim stage thresholds: lightest (0) ... deepest (3) */
 #define RFX_G_THERMAL_STAGE0_ACC	300000
@@ -166,14 +166,14 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_THERMAL_STAGE3_ACC	2000000
 
 /* Gaming feature defaults (calibrated for 1.0x unskewed PELT util) */
-#define RFX_G_HISPEED_PCT_DEFAULT	86
-#define RFX_G_LITTLE_HISPEED_PCT	84
-#define RFX_G_PRIME_HISPEED_PCT		80
-#define RFX_G_GO_HISPEED_PCT_DEFAULT	52
-#define RFX_G_PRIME_GO_HISPEED_PCT	56
-#define RFX_G_HISPEED_HOLD_US_DEFAULT	48000
-#define RFX_G_TOUCH_PCT_DEFAULT		68
-#define RFX_G_LITTLE_TOUCH_PCT_DEFAULT	58
+#define RFX_G_HISPEED_PCT_DEFAULT	78
+#define RFX_G_LITTLE_HISPEED_PCT	76
+#define RFX_G_PRIME_HISPEED_PCT		72
+#define RFX_G_GO_HISPEED_PCT_DEFAULT	56
+#define RFX_G_PRIME_GO_HISPEED_PCT	60
+#define RFX_G_HISPEED_HOLD_US_DEFAULT	32000
+#define RFX_G_TOUCH_PCT_DEFAULT		60
+#define RFX_G_LITTLE_TOUCH_PCT_DEFAULT	50
 #define RFX_G_TOUCH_MS_DEFAULT		90
 
 /* Gaming demand gate & idle latch */
@@ -204,18 +204,18 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_DESCEND_HOLD_NS		(16 * NSEC_PER_MSEC)	/* Bridges full 60fps frame valley */
 
 /* Gaming anti-spike render load band */
-#define RFX_G_STABILIZE_DEMAND_PCT	40
-#define RFX_G_STABILIZE_DWELL_NS	(150 * NSEC_PER_MSEC)
-#define RFX_G_PRIME_STABILIZE_DWELL_NS	(100 * NSEC_PER_MSEC)
+#define RFX_G_STABILIZE_DEMAND_PCT	44
+#define RFX_G_STABILIZE_DWELL_NS	(88 * NSEC_PER_MSEC)
+#define RFX_G_PRIME_STABILIZE_DWELL_NS	(56 * NSEC_PER_MSEC)
 
 /* Gaming thermal relief band */
-#define RFX_G_COOL_ENTER_PCT		77
-#define RFX_G_COOL_EXIT_PCT		85
-#define RFX_G_COOL_STEADY_FLOOR_PCT	38
-#define RFX_G_COOL_DEEP_PCT		55
-#define RFX_G_COOL_CAP_PCT		96
-#define RFX_G_COOL_LITTLE_CAP_PCT	100
-#define RFX_G_COOL_PRIME_CAP_PCT	90
+#define RFX_G_COOL_ENTER_PCT		80
+#define RFX_G_COOL_EXIT_PCT		86
+#define RFX_G_COOL_STEADY_FLOOR_PCT	36
+#define RFX_G_COOL_DEEP_PCT		56
+#define RFX_G_COOL_CAP_PCT		94
+#define RFX_G_COOL_LITTLE_CAP_PCT	98
+#define RFX_G_COOL_PRIME_CAP_PCT	84
 
 /*
  * Utilization EMA decay:
@@ -234,9 +234,9 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_HEADROOM_DAILY_HIGH		10
 #define RFX_HEADROOM_DAILY_GATE_LITTLE	15
 #define RFX_HEADROOM_DAILY_GATE_BIG	18
-#define RFX_HEADROOM_GAMING		32
-#define RFX_HEADROOM_GAMING_GATE	18
-#define RFX_SAT_TO_MAX_GAMING_PCT	73
+#define RFX_HEADROOM_GAMING		27
+#define RFX_HEADROOM_GAMING_GATE	20
+#define RFX_SAT_TO_MAX_GAMING_PCT	78
 #define RFX_SAT_TO_MAX_DAILY_PCT	88
 
 /* Effective ceiling filter */
@@ -665,7 +665,7 @@ static bool rfx_any_big_saturated(u64 mono_now)
 	for (i = 0; i < RFX_MAX_BIG_POLICIES; i++) {
 		u64 ts = (u64)atomic64_read(&rfx_big_sat_ts[i]);
 
-		if (ts && rfx_elapsed(mono_now, ts) >= (3 * NSEC_PER_MSEC))
+		if (ts && rfx_elapsed(mono_now, ts) >= (4 * NSEC_PER_MSEC))
 			return true;
 	}
 	return false;
@@ -873,26 +873,25 @@ static unsigned int rfx_stabilize_opp(struct rfx_policy *p, unsigned int freq,
 
 /*
  * Progressive thermal-accumulator ceiling for Prime cruising:
- * Keeps Prime at 100% peak OPPs during heavy single-thread bursts (>=78%
- * demand) or whenever Big is saturated, while trimming peak voltage overshoot
- * during prolonged moderate Prime cruising so multi-match thermal headroom
- * stays intact.
+ * Keeps Prime at 100% peak OPPs when thermally fresh or during critical
+ * single-thread bursts (>=88% demand), while trimming peak over-voltage
+ * wattage (88-96%) across sustained heavy sessions to control skin temp.
  */
 static unsigned int rfx_thermal_pace_pct(u64 acc, unsigned int demand_pct)
 {
 	unsigned int pct;
 
-	if (demand_pct >= 68)
+	if (demand_pct >= 88)
 		return 100U;
 
 	if (acc >= RFX_G_THERMAL_STAGE3_ACC)
-		pct = 94U;
+		pct = 88U;
 	else if (acc >= RFX_G_THERMAL_STAGE2_ACC)
-		pct = 95U;
+		pct = 91U;
 	else if (acc >= RFX_G_THERMAL_STAGE1_ACC)
-		pct = 96U;
+		pct = 94U;
 	else if (acc >= RFX_G_THERMAL_STAGE0_ACC)
-		pct = 98U;
+		pct = 96U;
 	else
 		return 100U;
 
@@ -914,14 +913,19 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fceil,
 	 * While thermally unthrottled in gaming_mode=1:
 	 * - Little and Big get full 100% fceil on demand so frame workers and
 	 *   primary render threads never self-throttle mid-match.
-	 * - Prime gets full 100% fceil under heavy demand or Big saturation,
-	 *   and gentle pacing only during prolonged moderate cruising.
+	 * - Prime uses progressive thermal pacing to curb peak X-core voltage
+	 *   heat while keeping >=94% available when Big saturates and 100% at
+	 *   critical Prime saturation (>=88%).
 	 */
 	if (!p->thermal_cooling && fceil_pct >= RFX_G_COOL_ENTER_PCT) {
-		if (!p->is_prime || rfx_any_big_saturated(mono_now))
+		unsigned int pct;
+
+		if (!p->is_prime)
 			return fceil;
-		return rfx_pct(fceil, rfx_thermal_pace_pct(p->thermal_energy_acc,
-							   demand_pct));
+		pct = rfx_thermal_pace_pct(p->thermal_energy_acc, demand_pct);
+		if (rfx_any_big_saturated(mono_now) && pct < 94U)
+			pct = 94U;
+		return rfx_pct(fceil, pct);
 	}
 
 	if (p->is_little) {
@@ -1168,7 +1172,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		}
 
 		if (hold && freq < p->next_freq) {
-			unsigned int hold_floor = max(fl, rfx_pct(fceil, little ? 60U : (prime ? 48U : 68U)));
+			unsigned int hold_floor = max(fl, rfx_pct(fceil, little ? 54U : (prime ? 44U : 62U)));
 
 			freq = min(p->next_freq, max(freq, hold_floor));
 		}
@@ -1241,10 +1245,10 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 				bool big_sat = rfx_any_big_saturated(mono_now);
 
 				if (big_sat)
-					boost_fl = max(boost_fl, rfx_pct(fceil, 70U));
-				else if ((tap_active && demand_pct >= 34) ||
-					 (touch_active && demand_pct >= 40))
-					boost_fl = max(boost_fl, rfx_pct(fceil, 60U));
+					boost_fl = max(boost_fl, rfx_pct(fceil, 64U));
+				else if ((tap_active && demand_pct >= 36) ||
+					 (touch_active && demand_pct >= 42))
+					boost_fl = max(boost_fl, rfx_pct(fceil, 54U));
 			} else if ((tap_active && demand_pct >= 28) ||
 				   (touch_active && demand_pct >= 34)) {
 				boost_fl = max(boost_fl,
@@ -1710,10 +1714,10 @@ static unsigned int rfx_next_freq(struct rfx_cpu *rfx_c, u64 time, bool gaming)
 			unsigned int cur_demand = (unsigned int)(p->filt_util * 100 / max_cap);
 			atomic64_t *slot = &rfx_big_sat_ts[p->big_slot];
 
-			if (cur_demand >= 70) {
+			if (cur_demand >= 76) {
 				if (!atomic64_read(slot))
 					atomic64_set(slot, (s64)ktime_get_mono_fast_ns());
-			} else if (cur_demand < 54) {
+			} else if (cur_demand < 60) {
 				atomic64_set(slot, 0);
 			}
 		}
