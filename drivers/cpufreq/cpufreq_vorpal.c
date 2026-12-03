@@ -147,8 +147,8 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_BIG_CAP_PCT		86
 
 /* Gaming burst caps (headroom for skill/crowd spikes when thermally cool) */
-#define RFX_G_BIG_BURST_CAP_PCT		95
-#define RFX_G_PRIME_BURST_CAP_PCT	88
+#define RFX_G_BIG_BURST_CAP_PCT		96
+#define RFX_G_PRIME_BURST_CAP_PCT	90
 
 /* Gaming sustained thermal pacer */
 #define RFX_G_SUSTAINED_TRIGGER_PCT	58
@@ -902,6 +902,7 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fceil,
 		bool prime_self_sustained = (p->sustained_high_since_ns &&
 			rfx_elapsed(time, p->sustained_high_since_ns) >= (5 * NSEC_PER_MSEC) &&
 			demand_pct >= 40);
+		bool prime_peak = burst_cool && demand_pct >= 80;
 		bool prime_burst = burst_cool &&
 				   (p->thermal_energy_acc < RFX_G_THERMAL_STAGE3_ACC ||
 				    demand_pct >= 88) &&
@@ -913,36 +914,46 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fceil,
 
 		/*
 		 * Keep Prime responsive during active touch panning and combat
-		 * without snapping down to a deep 54% cliff mid-frame, while
-		 * resting at 60% when idle and trimming high burst OPPs smoothly.
+		 * without snapping down to a 54% cliff mid-frame. Unlock full
+		 * 100% peak OPP whenever Prime itself carries heavy (>=80%)
+		 * single-thread demand while thermally cool, while holding Big
+		 * overflow bursts to the 90% efficiency knee.
 		 */
-		if (!big_sat && !prime_self_sustained &&
-		    !(touch_fast && demand_pct >= 28) &&
-		    demand_pct < 42) {
-			base_pct = 60U;
-		} else if (prime_burst) {
-			base_pct = RFX_G_PRIME_BURST_CAP_PCT;
-		} else {
-			base_pct = p->em_eff_pct ? p->em_eff_pct : RFX_G_PRIME_CAP_PCT;
-		}
-		pct = base_pct;
-
-		if (prime_burst) {
-			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
-				pct -= 3U;
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
-				pct -= 2U;
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
-				pct -= 1U;
-		} else if (pct > 60U) {
+		if (prime_peak) {
+			pct = 100U;
 			if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
-				pct = max(pct > 4 ? pct - 4 : 0, 72U);
+				pct = 96U;
 			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
-				pct = max(pct > 3 ? pct - 3 : 0, 73U);
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
-				pct = max(pct > 2 ? pct - 2 : 0, 74U);
-			else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
-				pct = max(pct > 1 ? pct - 1 : 0, 75U);
+				pct = 98U;
+		} else {
+			if (!big_sat && !prime_self_sustained &&
+			    !(touch_fast && demand_pct >= 28) &&
+			    demand_pct < 42) {
+				base_pct = 60U;
+			} else if (prime_burst) {
+				base_pct = RFX_G_PRIME_BURST_CAP_PCT;
+			} else {
+				base_pct = p->em_eff_pct ? p->em_eff_pct : RFX_G_PRIME_CAP_PCT;
+			}
+			pct = base_pct;
+
+			if (prime_burst) {
+				if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
+					pct -= 3U;
+				else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
+					pct -= 2U;
+				else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
+					pct -= 1U;
+			} else if (pct > 60U) {
+				if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE3_ACC)
+					pct = max(pct > 4 ? pct - 4 : 0, 72U);
+				else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE2_ACC)
+					pct = max(pct > 3 ? pct - 3 : 0, 73U);
+				else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE1_ACC)
+					pct = max(pct > 2 ? pct - 2 : 0, 74U);
+				else if (p->thermal_energy_acc >= RFX_G_THERMAL_STAGE0_ACC)
+					pct = max(pct > 1 ? pct - 1 : 0, 75U);
+			}
 		}
 
 		pcap = rfx_pct(fceil, pct);
