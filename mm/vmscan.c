@@ -133,6 +133,15 @@ struct scan_control {
 	/* The file pages on the current node are dangerously low */
 	unsigned int file_is_tiny:1;
 
+	/* The anonymous pages on the current node are below vm.anon_min_ratio */
+	unsigned int anon_below_min:1;
+
+	/* The clean file pages on the current node are below vm.clean_low_ratio */
+	unsigned int clean_below_low:1;
+
+	/* The clean file pages on the current node are below vm.clean_min_ratio */
+	unsigned int clean_below_min:1;
+
 	/* Allocation order */
 	s8 order;
 
@@ -179,10 +188,21 @@ struct scan_control {
 #define prefetchw_prev_lru_page(_page, _base, _field) do { } while (0)
 #endif
 
+int sysctl_workingset_protection __read_mostly = 1;
+u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
+u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
+u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
+static u64 sysctl_anon_min_ratio_kb  __read_mostly = 0;
+static u64 sysctl_clean_low_ratio_kb __read_mostly = 0;
+static u64 sysctl_clean_min_ratio_kb __read_mostly = 0;
+static u64 workingset_protection_prev_totalram __read_mostly = 0;
+
 /*
  * From 0 .. 200.  Higher means more swappy.
  */
 int vm_swappiness = 60;
+
+struct kcompress_t kcompress_data[MAX_NUMNODES];
 
 #define DEF_KSWAPD_THREADS_PER_NODE 1
 static int kswapd_threads = DEF_KSWAPD_THREADS_PER_NODE;
@@ -1172,6 +1192,12 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 		if (!sc->may_unmap && page_mapped(page))
 			goto keep_locked;
 
+		/* Keep a page only when its OWN type is below the hard min;
+		 * mirrors get_scan_count(). Unguarded anon_below_min blocked
+		 * file reclaim in swapless envs (recovery) -> OOM on big copy. */
+		if (page_is_file_lru(page) ? sc->clean_below_min : sc->anon_below_min)
+			goto keep_locked;
+
 		may_enter_fs = (sc->gfp_mask & __GFP_FS) ||
 			(PageSwapCache(page) && (sc->gfp_mask & __GFP_IO));
 
@@ -1581,7 +1607,6 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 	unsigned int nr_reclaimed;
 	struct page *page, *next;
 	LIST_HEAD(clean_pages);
-	unsigned int noreclaim_flag;
 
 	list_for_each_entry_safe(page, next, page_list, lru) {
 		if (page_is_file_lru(page) && !PageDirty(page) &&
@@ -1591,16 +1616,8 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 		}
 	}
 
-	/*
-	 * We should be safe here since we are only dealing with file pages and
-	 * we are not kswapd and therefore cannot write dirty file pages. But
-	 * call memalloc_noreclaim_save() anyway, just in case these conditions
-	 * change in the future.
-	 */
-	noreclaim_flag = memalloc_noreclaim_save();
 	nr_reclaimed = shrink_page_list(&clean_pages, zone->zone_pgdat, &sc,
 					&stat, true);
-	memalloc_noreclaim_restore(noreclaim_flag);
 	list_splice(&clean_pages, page_list);
 	mod_node_page_state(zone->zone_pgdat, NR_ISOLATED_FILE,
 			    -(long)nr_reclaimed);
@@ -2211,7 +2228,6 @@ unsigned long reclaim_pages(struct list_head *page_list)
 	LIST_HEAD(node_page_list);
 	struct reclaim_stat dummy_stat;
 	struct page *page;
-	unsigned int noreclaim_flag;
 	struct scan_control sc = {
 		.gfp_mask = GFP_KERNEL,
 		.priority = DEF_PRIORITY,
@@ -2219,8 +2235,6 @@ unsigned long reclaim_pages(struct list_head *page_list)
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
-
-	noreclaim_flag = memalloc_noreclaim_save();
 
 	while (!list_empty(page_list)) {
 		page = lru_to_page(page_list);
@@ -2257,8 +2271,6 @@ unsigned long reclaim_pages(struct list_head *page_list)
 			putback_lru_page(page);
 		}
 	}
-
-	memalloc_noreclaim_restore(noreclaim_flag);
 
 	return nr_reclaimed;
 }
@@ -2400,6 +2412,15 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	}
 
 	trace_android_rvh_set_balance_anon_file_reclaim(&balance_anon_file_reclaim);
+
+	/*
+	 * Force-scan anon if clean file pages is under vm.clean_low_ratio
+	 * or vm.clean_min_ratio.
+	 */
+	if (sc->clean_below_low || sc->clean_below_min) {
+		scan_balance = SCAN_ANON;
+		goto out;
+	}
 
 	/*
 	 * If there is enough inactive page cache, we do not reclaim
@@ -2548,6 +2569,14 @@ out:
 			BUG();
 		}
 
+		/*
+		 * Hard protection of the working set.
+		 * Don't reclaim anon/file pages when the amount is
+		 * below the watermark of the same type.
+		 */
+		if (file ? sc->clean_below_min : sc->anon_below_min)
+			scan = 0;
+
 		nr[lru] = scan;
 	}
 }
@@ -2561,9 +2590,53 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long nr_reclaimed = 0;
 	unsigned long nr_to_reclaim = sc->nr_to_reclaim;
 	bool proportional_reclaim;
+	bool saved_clean_min = sc->clean_below_min;
+	bool saved_anon_min = sc->anon_below_min;
 	struct blk_plug plug;
 
 	get_scan_count(lruvec, sc, nr);
+
+	/*
+	 * OOM escape: the le9uo hard watermarks (anon_below_min /
+	 * clean_below_min) zero the scan target in get_scan_count() when
+	 * their LRU is under its floor. If that leaves every evictable
+	 * LRU at zero, nothing is reclaimed this pass, priority lowers
+	 * one notch and the next pass reads the same watermarks and
+	 * zeroes again -- the loop burns out and OOM is the only exit.
+	 *
+	 * Only the *all-zero* case is a real deadlock. When refilling, we must
+	 * also drop the below_min gates for this pass so shrink_page_list()
+	 * does not bounce all isolated pages back to keep_locked.
+	 */
+	{
+		bool all_zero = true;
+
+		for_each_evictable_lru(lru) {
+			if (nr[lru]) {
+				all_zero = false;
+				break;
+			}
+		}
+		if (all_zero) {
+			struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+			bool can_swap = sc->may_swap &&
+					mem_cgroup_get_nr_swap_pages(memcg) > 0;
+
+			for_each_evictable_lru(lru) {
+				unsigned long size;
+
+				if (!is_file_lru(lru) && !can_swap)
+					continue;
+				size = lruvec_lru_size(lruvec, lru,
+						       sc->reclaim_idx);
+				if (size)
+					nr[lru] = max(1UL, size >> sc->priority);
+			}
+			sc->clean_below_min = 0;
+			if (can_swap)
+				sc->anon_below_min = 0;
+		}
+	}
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
@@ -2653,6 +2726,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		nr[lru] -= min(nr[lru], nr_scanned);
 	}
 	blk_finish_plug(&plug);
+	sc->clean_below_min = saved_clean_min;
+	sc->anon_below_min = saved_anon_min;
 	sc->nr_reclaimed += nr_reclaimed;
 
 	/*
@@ -2733,6 +2808,85 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 		inactive_lru_pages += node_page_state(pgdat, NR_INACTIVE_ANON);
 
 	return inactive_lru_pages > pages_for_compaction;
+}
+
+int vm_workingset_protection_update_handler(
+	struct ctl_table *table, int write,
+	void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+
+	workingset_protection_prev_totalram = 0;
+
+	return 0;
+}
+
+static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
+{
+	unsigned long node_mem_total;
+	struct sysinfo i;
+
+	if (!sysctl_workingset_protection || sc->priority <= DEF_PRIORITY - 2) {
+		sc->anon_below_min = 0;
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+		return;
+	}
+
+	if (likely(sysctl_anon_min_ratio  ||
+	           sysctl_clean_low_ratio ||
+	           sysctl_clean_min_ratio)) {
+#ifdef CONFIG_NUMA
+		si_meminfo_node(&i, pgdat->node_id);
+#else
+		si_meminfo(&i);
+#endif
+		node_mem_total = i.totalram;
+
+		if (unlikely(workingset_protection_prev_totalram != node_mem_total)) {
+			sysctl_anon_min_ratio_kb  =
+				node_mem_total * sysctl_anon_min_ratio  / 100;
+			sysctl_clean_low_ratio_kb =
+				node_mem_total * sysctl_clean_low_ratio / 100;
+			sysctl_clean_min_ratio_kb =
+				node_mem_total * sysctl_clean_min_ratio / 100;
+			workingset_protection_prev_totalram = node_mem_total;
+		}
+	}
+
+	if (sysctl_anon_min_ratio) {
+		unsigned long reclaimable_anon;
+
+		reclaimable_anon =
+			node_page_state(pgdat, NR_ACTIVE_ANON) +
+			node_page_state(pgdat, NR_INACTIVE_ANON) +
+			node_page_state(pgdat, NR_ISOLATED_ANON);
+
+		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
+	} else
+		sc->anon_below_min = 0;
+
+	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
+		unsigned long reclaimable_file, dirty, clean;
+
+		reclaimable_file =
+			node_page_state(pgdat, NR_ACTIVE_FILE) +
+			node_page_state(pgdat, NR_INACTIVE_FILE) +
+			node_page_state(pgdat, NR_ISOLATED_FILE);
+		dirty = node_page_state(pgdat, NR_FILE_DIRTY);
+		if (likely(reclaimable_file > dirty))
+			clean = reclaimable_file - dirty;
+		else
+			clean = 0;
+
+		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
+		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
+	} else {
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+	}
 }
 
 static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
@@ -2827,6 +2981,15 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	unsigned long file;
 
 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
+
+	/*
+	 * Set the le9uo workingset-protection floors before any LRU is
+	 * scanned.  prepare_workingset_protection() sets sc->anon_below_min
+	 * and sc->clean_below_min which get_scan_count() reads to zero
+	 * targets; it must run before shrink_node_memcgs() so the OOM
+	 * escape in shrink_lruvec() can actually see a zeroed target.
+	 */
+	prepare_workingset_protection(pgdat, sc);
 
 again:
 	memset(&sc->nr, 0, sizeof(sc->nr));
@@ -3310,16 +3473,6 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
 	return wmark_ok;
 }
 
-static __always_inline bool task_is_critical(void)
-{
-	char comm[TASK_COMM_LEN];
-	get_task_comm(comm, current);
-
-	return !strncmp(comm, "surfaceflinger", TASK_COMM_LEN) ||
-	       !strncmp(comm, "system_server", TASK_COMM_LEN) ||
-	       !strncmp(comm, "cameraserver", TASK_COMM_LEN);
-}
-
 /*
  * Throttle direct reclaimers if backing storage is backed by the network
  * and the PFMEMALLOC reserve for the preferred node is getting dangerously
@@ -3381,9 +3534,6 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 
 	/* If no zone was usable by the allocation flags then do not throttle */
 	if (!pgdat)
-		goto out;
-
-	if (task_is_critical())
 		goto out;
 
 	/* Account for the throttling */
@@ -4280,6 +4430,26 @@ int kswapd_run(int nid)
 		ret = PTR_ERR(pgdat->kswapd);
 		pgdat->kswapd = NULL;
 	}
+
+	ret = kfifo_alloc(&kcompress_data[nid].kcompress_fifo,
+			KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
+			GFP_KERNEL);
+	if (ret) {
+		pr_err("%s: fail to kfifo_alloc\n", __func__);
+		return ret;
+	}
+
+	kcompress_data[nid].kcompressd = kthread_create_on_node(kcompressd, pgdat, nid,
+			"kcompressd%d", nid);
+	if (IS_ERR(kcompress_data[nid].kcompressd)) {
+		pr_err("Failed to start kcompressd on node %d，ret=%ld\n",
+				nid, PTR_ERR(kcompress_data[nid].kcompressd));
+		kcompress_data[nid].kcompressd = NULL;
+		kfifo_free(&kcompress_data[nid].kcompress_fifo);
+	} else {
+		wake_up_process(kcompress_data[nid].kcompressd);
+	}
+
 	return ret;
 }
 
@@ -4289,7 +4459,8 @@ int kswapd_run(int nid)
  */
 void kswapd_stop(int nid)
 {
-	struct task_struct *kswapd = NODE_DATA(nid)->kswapd;
+	pg_data_t *pgdat = NODE_DATA(nid);
+	struct task_struct *kswapd = pgdat->kswapd;
 
 	if (kswapd_threads > 1) {
 		kswapd_per_node_stop(nid);
@@ -4298,7 +4469,13 @@ void kswapd_stop(int nid)
 
 	if (kswapd) {
 		kthread_stop(kswapd);
-		NODE_DATA(nid)->kswapd = NULL;
+		pgdat->kswapd = NULL;
+	}
+
+	if (kcompress_data[nid].kcompressd) {
+		kthread_stop(kcompress_data[nid].kcompressd);
+		kcompress_data[nid].kcompressd = NULL;
+		kfifo_free(&kcompress_data[nid].kcompress_fifo);
 	}
 }
 
