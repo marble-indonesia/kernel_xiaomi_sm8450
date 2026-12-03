@@ -131,7 +131,7 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_GAMING_DOWN_PCT_PER_2MS	1
 #define RFX_G_DOWN_FAST_PCT_DEFAULT	2
 #define RFX_G_DOWN_FAST_MS_DEFAULT	50
-#define RFX_G_MIN_SAMPLE_US_DEFAULT	10000
+#define RFX_G_MIN_SAMPLE_US_DEFAULT	12000
 #define RFX_G_ENERGY_AWARE_DEFAULT	0
 
 /* Gaming floors (% of effective ceiling) */
@@ -166,11 +166,11 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_THERMAL_STAGE3_ACC	2000000
 
 /* Gaming feature defaults (calibrated for 1.0x unskewed PELT util) */
-#define RFX_G_HISPEED_PCT_DEFAULT	58
-#define RFX_G_GO_HISPEED_PCT_DEFAULT	74
-#define RFX_G_HISPEED_HOLD_US_DEFAULT	6000
-#define RFX_G_TOUCH_PCT_DEFAULT		54
-#define RFX_G_LITTLE_TOUCH_PCT_DEFAULT	42
+#define RFX_G_HISPEED_PCT_DEFAULT	68
+#define RFX_G_GO_HISPEED_PCT_DEFAULT	66
+#define RFX_G_HISPEED_HOLD_US_DEFAULT	12000
+#define RFX_G_TOUCH_PCT_DEFAULT		60
+#define RFX_G_LITTLE_TOUCH_PCT_DEFAULT	46
 #define RFX_G_TOUCH_MS_DEFAULT		90
 
 /* Gaming demand gate & idle latch */
@@ -201,8 +201,8 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_DESCEND_HOLD_NS		(16 * NSEC_PER_MSEC)	/* Bridges full 60fps frame valley */
 
 /* Gaming anti-spike render load band */
-#define RFX_G_STABILIZE_DEMAND_PCT	45
-#define RFX_G_STABILIZE_DWELL_NS	(45 * NSEC_PER_MSEC)
+#define RFX_G_STABILIZE_DEMAND_PCT	42
+#define RFX_G_STABILIZE_DWELL_NS	(50 * NSEC_PER_MSEC)
 
 /* Gaming thermal relief band */
 #define RFX_G_COOL_ENTER_PCT		80
@@ -229,9 +229,9 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_HEADROOM_DAILY_HIGH		10
 #define RFX_HEADROOM_DAILY_GATE_LITTLE	15
 #define RFX_HEADROOM_DAILY_GATE_BIG	18
-#define RFX_HEADROOM_GAMING		16
-#define RFX_HEADROOM_GAMING_GATE	28
-#define RFX_SAT_TO_MAX_GAMING_PCT	90
+#define RFX_HEADROOM_GAMING		26
+#define RFX_HEADROOM_GAMING_GATE	22
+#define RFX_SAT_TO_MAX_GAMING_PCT	80
 #define RFX_SAT_TO_MAX_DAILY_PCT	88
 
 /* Effective ceiling filter */
@@ -895,6 +895,14 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fceil,
 		}
 
 		return rfx_pct(fceil, pct);
+	} else if (!p->thermal_cooling && fceil_pct >= RFX_G_COOL_ENTER_PCT) {
+		/*
+		 * While Big/Prime remain thermally unthrottled in gaming_mode=1,
+		 * do not impose artificial frequency caps so heavy engines
+		 * (e.g., 120fps Unreal pipelines with inter-thread/GPU waits)
+		 * can freely reach peak OPPs on demand.
+		 */
+		return fceil;
 	} else if (p->is_prime) {
 		bool tap_fast = rfx_is_tap_active(mono_now, 70);
 		bool touch_fast = rfx_is_touch_active(mono_now, RFX_G_TOUCH_MS_DEFAULT);
@@ -1305,9 +1313,10 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		if (!p->thermal_cooling) {
 			unsigned int boost_fl = 0;
 
-			if (little && (tap_active || touch_active)) {
-				boost_fl = rfx_pct(fceil, RFX_G_LITTLE_TOUCH_PCT_DEFAULT);
-			} else if (!little && !prime) {
+			if (little) {
+				if (tap_active || touch_active)
+					boost_fl = rfx_pct(fceil, RFX_G_LITTLE_TOUCH_PCT_DEFAULT);
+			} else {
 				if (RFX_G_HISPEED_PCT_DEFAULT) {
 					if (demand_pct >= RFX_G_GO_HISPEED_PCT_DEFAULT)
 						p->hispeed_hold_end_ns = time +
@@ -1317,9 +1326,16 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 						boost_fl = rfx_pct(fceil,
 								   RFX_G_HISPEED_PCT_DEFAULT);
 				}
-				if (tap_active || touch_active)
+				if (prime) {
+					bool big_sat = rfx_any_big_saturated(mono_now);
+
+					if (tap_active || touch_active || big_sat)
+						boost_fl = max(boost_fl,
+							rfx_pct(fceil, big_sat ? 64U : 56U));
+				} else if (tap_active || touch_active) {
 					boost_fl = max(boost_fl,
 						rfx_pct(fceil, RFX_G_TOUCH_PCT_DEFAULT));
+				}
 			}
 
 			if (boost_fl > eff_cap)
