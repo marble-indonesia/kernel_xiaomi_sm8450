@@ -19,7 +19,6 @@ enum FP_MODE {
 
 #define SUPPORT_NAV_EVENT
 
-// clang-format off
 #if defined(SUPPORT_NAV_EVENT)
 #define GF_NAV_INPUT_UP				KEY_UP
 #define GF_NAV_INPUT_DOWN			KEY_DOWN
@@ -37,7 +36,6 @@ enum FP_MODE {
 #define GF_KEY_INPUT_BACK			KEY_BACK
 #define GF_KEY_INPUT_POWER			KEY_POWER
 #define GF_KEY_INPUT_CAMERA			KEY_CAMERA
-// clang-format on
 
 #if defined(SUPPORT_NAV_EVENT)
 typedef enum gf_nav_event {
@@ -82,8 +80,7 @@ struct gf_ioc_chip_info {
 	unsigned char reserved[5];
 };
 
-// clang-format off
-#define GF_IOC_MAGIC	'g'			/* define magic number */
+#define GF_IOC_MAGIC	'g'			/*define magic number*/
 #define GF_IOC_INIT					_IOR(GF_IOC_MAGIC, 0, uint8_t)
 #define GF_IOC_EXIT					_IO(GF_IOC_MAGIC, 1)
 #define GF_IOC_RESET				_IO(GF_IOC_MAGIC, 2)
@@ -108,20 +105,19 @@ struct gf_ioc_chip_info {
 
 /*#define AP_CONTROL_CLK       1*/
 #define USE_PLATFORM_BUS		1
-//#define  USE_SPI_BUS  1
-//#define GF_FASYNC   1 /* If support fasync mechanism */
+/*#define  USE_SPI_BUS  1*/
+/*#define GF_FASYNC   1*//*If support fasync mechanism.*/
 //#define CONFIG_FINGERPRINT_FP_VREG_CONTROL
 //#ifndef CONFIG_FINGERPRINT_FP_VREG_CONTROL
 //#define GF_PW_CTL 1
 //#endif
 #undef GF_PW_CTL
 
-#define GF_NETLINK_ENABLE		1
-#define GF_NET_EVENT_IRQ		1
-#define GF_NET_EVENT_FB_BLACK	2
-#define GF_NET_EVENT_FB_UNBLACK	3
-#define NETLINK_TEST			25
-// clang-format on
+#define GF_NETLINK_ENABLE 1
+#define GF_NET_EVENT_IRQ 1
+#define GF_NET_EVENT_FB_BLACK 2
+#define GF_NET_EVENT_FB_UNBLACK 3
+#define NETLINK_TEST 25
 
 struct gf_dev {
 	dev_t devt;
@@ -153,10 +149,12 @@ struct gf_dev {
 	char fb_black;
 	char wait_finger_down;
 	struct work_struct work;
-	uint32_t key_flag; /*if not up, flag = 1*/
+	uint32_t key_flag;  /*if not up, flag = 1*/
 #ifdef CONFIG_FINGERPRINT_FP_VREG_CONTROL
 	struct regulator *vreg;
 #endif
+
+
 };
 
 int gf_parse_dts(struct gf_dev *gf_dev);
