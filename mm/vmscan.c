@@ -189,6 +189,16 @@ struct scan_control {
 #define prefetchw_prev_lru_page(_page, _base, _field) do { } while (0)
 #endif
 
+#ifndef CONFIG_ANON_MIN_RATIO
+#define CONFIG_ANON_MIN_RATIO 15
+#endif
+#ifndef CONFIG_CLEAN_LOW_RATIO
+#define CONFIG_CLEAN_LOW_RATIO 0
+#endif
+#ifndef CONFIG_CLEAN_MIN_RATIO
+#define CONFIG_CLEAN_MIN_RATIO 15
+#endif
+
 int sysctl_workingset_protection __read_mostly = 1;
 u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
 u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
@@ -1370,6 +1380,21 @@ static unsigned int shrink_page_list(struct list_head *page_list,
 
 				/* Adding to swap updated mapping */
 				mapping = page_mapping(page);
+			}
+
+			/* Offload anonymous page compression/swapout to kcompressd */
+			if (current_is_kswapd() && PageSwapCache(page) &&
+			    !page_mapped(page) && PageDirty(page) &&
+			    kcompress_data[pgdat->node_id].kcompressd) {
+				struct kcompress_t *kc = &kcompress_data[pgdat->node_id];
+
+				if (kfifo_avail(&kc->kcompress_fifo) >= sizeof(struct page *)) {
+					get_page(page);
+					unlock_page(page);
+					kfifo_in(&kc->kcompress_fifo, &page, sizeof(struct page *));
+					wake_up_interruptible(&kc->kcompressd_wait);
+					continue;
+				}
 			}
 		} else if (unlikely(PageTransHuge(page))) {
 			/* Split file THP */
@@ -4420,6 +4445,95 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
  * This kswapd start function will be called by init and node-hot-add.
  * On node-hot-add, kswapd will moved to proper cpus if cpus are hot-added.
  */
+static void kcompressd_try_to_sleep(struct kcompress_t *kc)
+{
+	DEFINE_WAIT(wait);
+
+	if (freezing(current) || kthread_should_stop())
+		return;
+
+	prepare_to_wait(&kc->kcompressd_wait, &wait, TASK_INTERRUPTIBLE);
+
+	if (kfifo_is_empty(&kc->kcompress_fifo)) {
+		if (!kthread_should_stop())
+			schedule();
+	}
+
+	finish_wait(&kc->kcompressd_wait, &wait);
+}
+
+static int kcompressd(void *p)
+{
+	pg_data_t *pgdat = (pg_data_t *)p;
+	int nid = pgdat->node_id;
+	struct kcompress_t *kc = &kcompress_data[nid];
+
+	current->flags |= PF_MEMALLOC | PF_SWAPWRITE | PF_KSWAPD;
+	set_freezable();
+
+	while (!kthread_should_stop()) {
+		struct page *page;
+
+		kcompressd_try_to_sleep(kc);
+
+		try_to_freeze();
+		if (kthread_should_stop())
+			break;
+
+		while (kfifo_out(&kc->kcompress_fifo, &page, sizeof(page)) == sizeof(page)) {
+			struct address_space *mapping;
+
+			if (unlikely(!page))
+				continue;
+
+			if (!trylock_page(page)) {
+				putback_lru_page(page);
+				continue;
+			}
+
+			if (!PageSwapCache(page) || PageWriteback(page) || !PageDirty(page)) {
+				unlock_page(page);
+				putback_lru_page(page);
+				continue;
+			}
+
+			mapping = page_mapping(page);
+			try_to_unmap_flush_dirty();
+
+			switch (pageout(page, mapping)) {
+			case PAGE_KEEP:
+			case PAGE_ACTIVATE:
+				unlock_page(page);
+				putback_lru_page(page);
+				break;
+			case PAGE_SUCCESS:
+				if (!PageWriteback(page) && !PageDirty(page)) {
+					if (trylock_page(page)) {
+						if (!PageDirty(page) && !PageWriteback(page)) {
+							mapping = page_mapping(page);
+							if (mapping && __remove_mapping(mapping, page, true, NULL)) {
+								unlock_page(page);
+								put_page(page);
+								break;
+							}
+						}
+						unlock_page(page);
+					}
+				}
+				putback_lru_page(page);
+				break;
+			case PAGE_CLEAN:
+				unlock_page(page);
+				putback_lru_page(page);
+				break;
+			}
+		}
+	}
+
+	current->flags &= ~(PF_MEMALLOC | PF_SWAPWRITE | PF_KSWAPD);
+	return 0;
+}
+
 int kswapd_run(int nid)
 {
 	pg_data_t *pgdat = NODE_DATA(nid);
@@ -4439,6 +4553,8 @@ int kswapd_run(int nid)
 		ret = PTR_ERR(pgdat->kswapd);
 		pgdat->kswapd = NULL;
 	}
+
+	init_waitqueue_head(&kcompress_data[nid].kcompressd_wait);
 
 	ret = kfifo_alloc(&kcompress_data[nid].kcompress_fifo,
 			KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
