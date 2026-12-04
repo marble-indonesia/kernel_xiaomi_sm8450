@@ -1613,7 +1613,6 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
 {
 	struct glink_channel *channel = to_glink_channel(ept);
 	struct qcom_glink *glink = channel->glink;
-	struct rpmsg_channel_info chinfo;
 	unsigned long flags;
 
 	spin_lock_irqsave(&channel->recv_lock, flags);
@@ -1969,9 +1968,20 @@ free_channel:
 	return ret;
 }
 
-static void qcom_glink_rx_close(struct qcom_glink *glink, unsigned int rcid)
+static void qcom_glink_remove_rpmsg_device(struct qcom_glink *glink,
+					   struct glink_channel *channel)
 {
 	struct rpmsg_channel_info chinfo;
+
+	strncpy(chinfo.name, channel->name, sizeof(chinfo.name));
+	chinfo.src = RPMSG_ADDR_ANY;
+	chinfo.dst = RPMSG_ADDR_ANY;
+
+	rpmsg_unregister_device(glink->dev, &chinfo);
+}
+
+static void qcom_glink_rx_close(struct qcom_glink *glink, unsigned int rcid)
+{
 	struct glink_channel *channel;
 	unsigned long flags;
 
