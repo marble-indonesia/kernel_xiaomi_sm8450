@@ -28,6 +28,7 @@
 #include <linux/file.h>
 #include <linux/writeback.h>
 #include <linux/blkdev.h>
+#include <linux/kfifo.h>
 #include <linux/buffer_head.h>	/* for try_to_release_page(),
 					buffer_heads_over_limit */
 #include <linux/mm_inline.h>
@@ -201,6 +202,14 @@ static u64 workingset_protection_prev_totalram __read_mostly = 0;
  * From 0 .. 200.  Higher means more swappy.
  */
 int vm_swappiness = 60;
+
+#define KCOMPRESS_FIFO_SIZE 256
+
+struct kcompress_t {
+	struct task_struct *kcompressd;
+	wait_queue_head_t kcompressd_wait;
+	struct kfifo kcompress_fifo;
+};
 
 struct kcompress_t kcompress_data[MAX_NUMNODES];
 

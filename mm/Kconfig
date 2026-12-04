@@ -290,6 +290,27 @@ config BOUNCE
 	  by default when ZONE_DMA or HIGHMEM is selected, but you
 	  may say n to override this.
 
+config ANON_MIN_RATIO
+	int "Default value for vm.anon_min_ratio"
+	range 0 100
+	default 15
+	help
+	  Minimum percentage of anonymous memory to protect from reclaim.
+
+config CLEAN_LOW_RATIO
+	int "Default value for vm.clean_low_ratio"
+	range 0 100
+	default 0
+	help
+	  Low watermark percentage for clean pagecache pages.
+
+config CLEAN_MIN_RATIO
+	int "Default value for vm.clean_min_ratio"
+	range 0 100
+	default 15
+	help
+	  Minimum percentage of clean pagecache pages to protect from reclaim.
+
 config VIRT_TO_BUS
 	bool
 	help
