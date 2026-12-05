@@ -75,6 +75,7 @@ enum schedutil_type {
 extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 					unsigned long max, enum schedutil_type type,
 					struct task_struct *p);
+extern unsigned long sched_cpu_util(int cpu);
 
 /* Tunable constants & architectural defaults */
 
