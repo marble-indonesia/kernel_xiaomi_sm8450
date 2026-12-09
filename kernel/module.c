@@ -1346,9 +1346,9 @@ static int check_version(const struct load_info *info,
 	return 1;
 
 bad_version:
-	pr_warn("%s: disagrees about version of symbol %s\n",
+	pr_warn("%s: disagrees about version of symbol %s, but ignore...\n",
 	       info->name, symname);
-	return 0;
+	return 1;
 }
 
 static inline int check_modstruct_version(const struct load_info *info,
@@ -3563,6 +3563,29 @@ int __weak module_frob_arch_sections(Elf_Ehdr *hdr,
 
 /* module_blacklist is a comma-separated list of module names */
 static char *module_blacklist;
+static char *custom_module_blacklist[] = {
+#if IS_BUILTIN(CONFIG_ZRAM)
+    "zram",
+#endif
+#if IS_BUILTIN(CONFIG_ZSMALLOC)
+    "zsmalloc",
+#endif
+#if IS_BUILTIN(CONFIG_MQ_IOSCHED_ADIOS)
+    "adios",
+#endif
+};
+
+static bool builtin_blacklisted(const char *module_name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(custom_module_blacklist); i++)
+		if (!strcmp(module_name, custom_module_blacklist[i]))
+			return true;
+
+	return false;
+}
+
 static bool blacklisted(const char *module_name)
 {
 	const char *p;
@@ -3578,6 +3601,7 @@ static bool blacklisted(const char *module_name)
 		if (p[len] == ',')
 			len++;
 	}
+
 	return false;
 }
 core_param(module_blacklist, module_blacklist, charp, 0400);
@@ -4020,6 +4044,17 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	err = setup_load_info(info, flags);
 	if (err)
 		goto free_copy;
+
+	/*
+	 * Built-in replacements (zram/zsmalloc/adios) must return 0 so Android
+	 * first-stage/second-stage init modprobe does not abort boot when
+	 * vendor modules.load attempts to load them. Explicit cmdline
+	 * module_blacklist= entries still fail with -EPERM.
+	 */
+	if (builtin_blacklisted(info->name)) {
+		pr_info("Module %s is built-in, skipping load\n", info->name);
+		goto free_copy;
+	}
 
 	/*
 	 * Now that we know we have the correct module name, check
