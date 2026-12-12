@@ -109,6 +109,30 @@ struct teo_cpu {
 
 static DEFINE_PER_CPU(struct teo_cpu, teo_cpus);
 
+static bool teo_cpu_is_utilized(int cpu, struct teo_cpu *cpu_data)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+	(void)cpu_data;
+	return cap ? sched_cpu_util(cpu) > (cap >> 3) : false;
+}
+
+unsigned long teo_cpu_get_util_threshold(int cpu)
+{
+	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, cpu);
+
+	return cpu_data->util_threshold;
+}
+EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold);
+
+void teo_cpu_set_util_threshold(int cpu, unsigned long util)
+{
+	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, cpu);
+
+	cpu_data->util_threshold = util;
+}
+EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold);
+
 /**
  * teo_update - Update CPU data after wakeup.
  * @drv: cpuidle driver containing state data.
@@ -242,6 +266,7 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 {
 	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, dev->cpu);
 	s64 latency_req = cpuidle_governor_latency_req(dev->cpu);
+	s64 sleep_ns;
 	u64 duration_ns;
 	unsigned int hits, misses, early_hits;
 	int max_early_idx, prev_max_early_idx, constraint_idx, idx, i;
@@ -254,7 +279,8 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 
 	cpu_data->time_span_ns = local_clock();
 
-	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
+	sleep_ns = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
+	duration_ns = sleep_ns < 0 ? 0 : (u64)sleep_ns;
 	cpu_data->sleep_length_ns = duration_ns;
 
 	hits = 0;
@@ -329,8 +355,8 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		if (s->target_residency_ns > duration_ns)
 			break;
 
-		if (s->exit_latency_ns > latency_req && constraint_idx > i)
-			constraint_idx = i;
+		if (s->exit_latency_ns > latency_req && constraint_idx > max(idx, 0))
+			constraint_idx = max(idx, 0);
 
 		idx = i;
 		hits = cpu_data->states[i].hits;
@@ -412,6 +438,18 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 								       idx, avg_ns);
 			}
 		}
+	}
+
+	/*
+	 * If the CPU is utilized, avoid deep idle states to reduce latency.
+	 */
+	if (idx > 0 && teo_cpu_is_utilized(dev->cpu, cpu_data) &&
+	    (drv->states[idx].exit_latency_ns > 100000ULL ||
+	     (drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP))) {
+		u64 span_ns = drv->states[idx].target_residency_ns >> 1;
+
+		idx = teo_find_shallower_state(drv, dev, idx, span_ns);
+		duration_ns = span_ns;
 	}
 
 	/*
