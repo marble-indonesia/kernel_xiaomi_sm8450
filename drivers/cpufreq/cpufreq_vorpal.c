@@ -62,6 +62,11 @@ enum schedutil_type {
 extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 					unsigned long max, enum schedutil_type type,
 					struct task_struct *p);
+static inline unsigned long sched_cpu_util(int cpu)
+{
+	return schedutil_cpu_util(cpu, 0, ULONG_MAX, 0, 0);
+}
+
 
 /* Daily profile (gaming_mode=0) */
 #define RFX_LITTLE_RATE_US		2000
@@ -2052,9 +2057,7 @@ static void rfx_update(struct update_util_data *hook, u64 time,
 		WRITE_ONCE(p->last_eval_time, time);
 
 		if (committed) {
-			trace_vorpal(rfx_c->cpu, atomic_read(&rfx_gaming),
-				     p->next_freq, p->dbg_demand_pct,
-				     p->dbg_fceil_pct);
+			trace_vorpal(rfx_c->cpu, atomic_read(&rfx_gaming), p->next_freq, p->dbg_demand_pct, p->dbg_fceil_pct, 0, 0, 0);
 
 			if (p->policy->fast_switch_enabled) {
 				cpufreq_driver_fast_switch(p->policy,
@@ -3209,3 +3212,9 @@ module_exit(vorpal_gov_exit);
 MODULE_AUTHOR("Steambot12");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Vorpal CPUFreq Governor v2.4");
+
+bool vorpal_is_gaming_mode(void)
+{
+	return atomic_read(&rfx_gaming) != 0;
+}
+EXPORT_SYMBOL_GPL(vorpal_is_gaming_mode);
