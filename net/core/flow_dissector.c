@@ -1624,7 +1624,7 @@ EXPORT_SYMBOL_GPL(__skb_get_hash_symmetric);
  */
 void __skb_get_hash(struct sk_buff *skb)
 {
-	__skb_get_hash_net(NULL, skb);
+	__skb_get_hash_symmetric(skb);
 }
 EXPORT_SYMBOL(__skb_get_hash);
 

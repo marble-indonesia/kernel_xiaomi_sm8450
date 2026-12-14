@@ -217,6 +217,13 @@ static inline unsigned long sched_cpu_util(int cpu)
 #define IOWAIT_BOOST_MIN		(SCHED_CAPACITY_SCALE / 8)
 
 static atomic_t rfx_gaming = ATOMIC_INIT(0);
+
+bool vorpal_is_gaming_mode(void)
+{
+	return atomic_read(&rfx_gaming) != 0;
+}
+EXPORT_SYMBOL_GPL(vorpal_is_gaming_mode);
+
 static atomic64_t rfx_input_ts = ATOMIC64_INIT(0);
 static atomic_t rfx_finger_down = ATOMIC_INIT(0);
 static atomic64_t rfx_tap_ts = ATOMIC64_INIT(0);
