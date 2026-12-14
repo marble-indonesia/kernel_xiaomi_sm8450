@@ -159,8 +159,11 @@ static int clk_rcg2_set_force_enable(struct clk_hw *hw)
 		return ret;
 
 	for (; count > 0; count--) {
-		if (clk_rcg2_is_enabled(hw))
+		ret = clk_rcg2_is_enabled(hw);
+		if (ret < 0)
 			return ret;
+		if (ret)
+			return 0;
 		/* Delay for 1usec and retry polling the status bit */
 		udelay(1);
 	}
@@ -1320,40 +1323,6 @@ const struct clk_ops clk_gfx3d_ops = {
 	.debug_init = clk_common_debug_init,
 };
 EXPORT_SYMBOL_GPL(clk_gfx3d_ops);
-
-static int clk_rcg2_set_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	const char *name = clk_hw_get_name(hw);
-	int ret, count;
-
-	ret = regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-				 CMD_ROOT_EN, CMD_ROOT_EN);
-	if (ret)
-		return ret;
-
-	/* wait for RCG to turn ON */
-	for (count = 500; count > 0; count--) {
-		ret = clk_rcg2_is_enabled(hw);
-		if (ret < 0)
-			return ret;
-		if (ret)
-			return 0;
-
-		udelay(1);
-	}
-
-	pr_err("%s: RCG did not turn on\n", name);
-	return -ETIMEDOUT;
-}
-
-static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
-{
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-
-	return regmap_update_bits(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG,
-					CMD_ROOT_EN, 0);
-}
 
 static int
 clk_rcg2_shared_force_enable_clear(struct clk_hw *hw, const struct freq_tbl *f)

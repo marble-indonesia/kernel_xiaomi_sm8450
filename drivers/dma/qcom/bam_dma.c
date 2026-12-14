@@ -1505,6 +1505,10 @@ static int bam_dma_remove(struct platform_device *pdev)
 	struct bam_device *bdev = platform_get_drvdata(pdev);
 	u32 i;
 
+	DMA_BAM_DBG(bdev, "%s\n", __func__);
+	if (bdev->ipc_log_dma)
+		ipc_log_context_destroy(bdev->ipc_log_dma);
+
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_force_suspend(&pdev->dev);
 
