@@ -16,10 +16,6 @@ struct swsusp_info {
 	unsigned long		size;
 } __aligned(PAGE_SIZE);
 
-#if defined(CONFIG_SUSPEND) || defined(CONFIG_HIBERNATION)
-extern int pm_sleep_fs_sync(void);
-#endif
-
 #ifdef CONFIG_HIBERNATION
 /* kernel/power/snapshot.c */
 extern void __init hibernate_reserved_size_init(void);
@@ -323,7 +319,6 @@ extern int pm_autosleep_set_state(suspend_state_t state);
 static inline int pm_autosleep_init(void) { return 0; }
 static inline int pm_autosleep_lock(void) { return 0; }
 static inline void pm_autosleep_unlock(void) {}
-static inline suspend_state_t pm_autosleep_state(void) { return PM_SUSPEND_ON; }
 
 #endif /* !CONFIG_PM_AUTOSLEEP */
 
