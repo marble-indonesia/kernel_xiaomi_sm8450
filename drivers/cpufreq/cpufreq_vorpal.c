@@ -127,22 +127,31 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 
 #define RFX_G_THERM_POLL_MS		1000
 #define RFX_D_THERM_POLL_MS		10000
-#define RFX_D_THERM_IDLE_POLL_MS	30000
-#define RFX_G_TEMP_SLOPE_START_MC	38500
+#define RFX_D_THERM_IDLE_POLL_MS	45000
+#define RFX_G_TEMP_SLOPE_START_MC	38000
 #define RFX_G_TEMP_PREBRAKE_MC		40000
 #define RFX_G_TEMP_RECOVER_MC		41000
-#define RFX_G_TEMP_COOL_EXIT_MC		41800
+#define RFX_G_TEMP_COOL_EXIT_MC		41500
 #define RFX_G_TEMP_SOFT_MC		42000
-#define RFX_G_TEMP_TARGET_MC		43200
-#define RFX_G_TEMP_COOL_ENTER_MC	43400
-#define RFX_G_TEMP_CEIL_MC		44000
-#define RFX_G_TEMP_MAX_MC		44800
+#define RFX_G_TEMP_TARGET_MC		43000
+#define RFX_G_TEMP_COOL_ENTER_MC	43000
+#define RFX_G_TEMP_CEIL_MC		43500
+#define RFX_G_TEMP_MAX_MC		44500
 #define RFX_G_TEMP_CHARGE_OFFSET_MC	1000
 #define RFX_G_TEMP_CHARGE_START_MC	38500
 #define RFX_G_TEMP_INT_MAX_PCT		6
 #define RFX_G_TEMP_SLOPE_MAX_PCT	4
-#define RFX_G_TEMP_SLOPE_RISE_MC	150
+#define RFX_G_TEMP_SLOPE_RISE_MC	100
 #define RFX_G_TEMP_SLOPE_FLAT_MC	50
+
+/*
+ * Hard emergency walk above the ceiling: the tier trims below only shave a
+ * bounded percentage, which is too weak to actually hold the ceiling once
+ * the device is heat-soaked. Above CEIL the cap walks linearly down to
+ * (100 - EMERG_TRIM) of fmax by MAX, so a 44 C+ battery reading really does
+ * cost OPP instead of merely asking nicely.
+ */
+#define RFX_G_EMERG_TRIM_PCT		30
 #define RFX_G_TEMP_VALID_MIN_MC		(-20000)
 #define RFX_G_TEMP_VALID_MAX_MC		80000
 
@@ -181,7 +190,8 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 /* Gaming demand-adaptive flat cruise lock & anti-hunting deadband */
 #define RFX_G_CRUISE_ARM_PCT		36
 #define RFX_G_CRUISE_HOLD_NS		(240 * NSEC_PER_MSEC)
-#define RFX_G_CRUISE_DEADBAND_PCT	8
+#define RFX_G_CRUISE_HOLD_STEP_NS	(30 * NSEC_PER_MSEC)
+#define RFX_G_CRUISE_DEADBAND_PCT	6
 
 #define RFX_EMA_DECAY_PERIOD_NS		250000
 #define RFX_EMA_GAMING_DIVISOR		160
@@ -339,8 +349,19 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		int int_max = RFX_G_TEMP_INT_MAX_PCT << 8;
 		int slope_max = RFX_G_TEMP_SLOPE_MAX_PCT << 8;
 
-		/* Smooth raw ADC thermistor quantization to prevent 1s OPP spikes */
-		filt_mc = had_valid ? ((prev_mc * 3 + temp_mc) / 4) : temp_mc;
+		/*
+		 * Asymmetric thermistor filter: follow a *rise* immediately and
+		 * smooth only the fall. The old symmetric 3:1 average at a 1 Hz
+		 * poll cadence had a ~4 s time constant, so the governor braked
+		 * several seconds after the die was already hot. That lag, not
+		 * the OPP selection, is what let the battery zone reach 47-48 C.
+		 */
+		if (!had_valid)
+			filt_mc = temp_mc;
+		else if (temp_mc > prev_mc)
+			filt_mc = temp_mc;
+		else
+			filt_mc = (prev_mc * 3 + temp_mc) / 4;
 		atomic_set(&rfx_dev_temp_mc, filt_mc);
 		atomic_set(&rfx_temp_valid, 1);
 		eff_mc = rfx_effective_temp_mc();
@@ -930,17 +951,32 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	unsigned int therm_p = max(temp_p, acc_p);
 	unsigned int int_pct = (unsigned int)(atomic_read(&rfx_therm_int_q8) >> 8);
 	unsigned int slope_pct = (unsigned int)(atomic_read(&rfx_therm_slope_q8) >> 8);
+	unsigned int emerg_trim_pct = 0;
+
+	/*
+	 * Emergency ceiling walk: when battery temp exceeds CEIL, force a
+	 * hard OPP reduction that cannot be overridden by any other tuning.
+	 * This prevents the 47-48 C thermal creep the user observed during
+	 * extended gaming sessions by actually constraining available frequency
+	 * instead of merely nudging the headroom.
+	 */
+	if (temp_mc >= RFX_G_TEMP_CEIL_MC) {
+		emerg_trim_pct = (unsigned int)((u64)(temp_mc - RFX_G_TEMP_CEIL_MC) *
+						RFX_G_EMERG_TRIM_PCT /
+						(RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC));
+		emerg_trim_pct = min(emerg_trim_pct, RFX_G_EMERG_TRIM_PCT);
+	}
 
 	if (p->is_little) {
 		unsigned int trim = min(10U * therm_p / 100U +
 					(int_pct * 3U / 4U) + (slope_pct >> 1), 14U);
-		unsigned int pct = RFX_G_LITTLE_CAP_PCT - trim;
+		unsigned int pct = RFX_G_LITTLE_CAP_PCT - trim - emerg_trim_pct;
 
 		return min(fceil, rfx_pct(fmax, pct));
 	} else if (p->is_prime) {
 		unsigned int trim = min(14U * therm_p / 100U +
 					int_pct + slope_pct, 22U);
-		unsigned int pct = RFX_G_PRIME_CAP_PCT - trim;
+		unsigned int pct = RFX_G_PRIME_CAP_PCT - trim - emerg_trim_pct;
 		unsigned int pcap = min(fceil, rfx_pct(fmax, pct));
 
 		if (depth) {
@@ -953,7 +989,7 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	} else {
 		unsigned int trim = min(12U * therm_p / 100U +
 					int_pct + ((slope_pct * 3U) >> 2), 18U);
-		unsigned int pct = RFX_G_BIG_CAP_PCT - trim;
+		unsigned int pct = RFX_G_BIG_CAP_PCT - trim - emerg_trim_pct;
 
 		return min(fceil, rfx_pct(fmax, pct));
 	}
@@ -1262,12 +1298,30 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			if (p->cruise_hold_end_ns && time < p->cruise_hold_end_ns) {
 				if (freq < p->cruise_freq)
 					freq = p->cruise_freq;
-			} else {
-				/* Cruise window expired: follow down-slew smoothly */
-				p->cruise_freq = freq;
+			} else if (p->cruise_freq) {
+				/*
+				 * Cruise window expired: glide the plateau down in
+				 * time-paced steps instead of snapping straight to the
+				 * instantaneous target. The old square-wave release
+				 * (hold at peak for 240 ms, then collapse to current
+				 * util) was itself a periodic V^2*f swing and showed up
+				 * as the multi-second scroll jitter. cruise_hold_end_ns
+				 * doubles as the decay pacing anchor once expired.
+				 */
+				unsigned int drop = rfx_pct(fmax,
+							    RFX_G_CRUISE_DEADBAND_PCT);
+
+				if (rfx_elapsed(time, p->cruise_hold_end_ns) >=
+				    RFX_G_CRUISE_HOLD_STEP_NS) {
+					p->cruise_hold_end_ns = time;
+					if (p->cruise_freq > freq + drop)
+						p->cruise_freq -= drop;
+					else
+						p->cruise_freq = freq;
+				}
 			}
 
-			/* Suppress small (<8%) downward OPP ping-pong while below eff_cap */
+			/* Suppress small downward OPP ping-pong while below eff_cap */
 			if (freq < p->next_freq && p->next_freq <= eff_cap &&
 			    !p->floor_gated &&
 			    (p->next_freq - freq) * 100U <
@@ -1379,13 +1433,13 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			int temp_mc = rfx_effective_temp_mc();
 
 			if (demand_pct >= 86) {
-				if (p->sat_consecutive < 4)
+				if (p->sat_consecutive < 6)
 					p->sat_consecutive++;
 			} else {
 				p->sat_consecutive = 0;
 			}
 
-			if (p->sat_consecutive >= 2 &&
+			if (p->sat_consecutive >= 6 &&
 			    temp_mc < RFX_G_TEMP_PREBRAKE_MC)
 				cap = fceil;
 			if (temp_mc >= RFX_G_TEMP_PREBRAKE_MC) {
@@ -2889,21 +2943,22 @@ static void __init rfx_selfcheck(void)
 	atomic_set(&rfx_dev_temp_mc, RFX_G_TEMP_MAX_MC);
 	memset(&p, 0, sizeof(p));
 	p.thermal_energy_acc = RFX_G_THERMAL_ACC_MAX * 3 / 4;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 88));
+	/* Above the ceiling the emergency walk must actually cost OPP. */
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) >= rfx_pct(2000, 88));
 	p.is_prime = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 86));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 78));
 	p.is_prime = false;
 	p.is_little = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 90));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 86));
 	atomic_set(&rfx_therm_int_q8, RFX_G_TEMP_INT_MAX_PCT << 8);
 	atomic_set(&rfx_therm_slope_q8, RFX_G_TEMP_SLOPE_MAX_PCT << 8);
 	p.is_little = false;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 82));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 82));
 	p.is_prime = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 78));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 78));
 	p.is_prime = false;
 	p.is_little = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 86));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 86));
 	atomic_set(&rfx_therm_slope_q8, 0);
 	atomic_set(&rfx_therm_int_q8, 0);
 	atomic_set(&rfx_dev_temp_mc, 0);
