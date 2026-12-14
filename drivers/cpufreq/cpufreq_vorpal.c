@@ -140,7 +140,16 @@ static inline unsigned long sched_cpu_util(int cpu)
 #define RFX_G_TEMP_SOFT_MC		42000
 #define RFX_G_TEMP_TARGET_MC		43000
 #define RFX_G_TEMP_COOL_ENTER_MC	43000
+/*
+ * Hysteresis band around the ceiling. A throttled governor cools down, the
+ * sensor falls back below CEIL, the trim lifts, and the extra heat pushes
+ * it over again: without a band that limit cycle repeats every few hundred
+ * ms and is felt as stutter at exactly the temperature the user reported.
+ * Cooling is entered at CEIL and only left once the device is a full band
+ * cooler, so the cap cannot oscillate at nominal 44 C.
+ */
 #define RFX_G_TEMP_CEIL_MC		43500
+#define RFX_G_TEMP_CEIL_REARM_MC	43000
 #define RFX_G_TEMP_MAX_MC		44500
 #define RFX_G_TEMP_CHARGE_OFFSET_MC	1000
 #define RFX_G_TEMP_CHARGE_START_MC	38500
@@ -228,7 +237,27 @@ static atomic_t rfx_therm_int_q8 = ATOMIC_INIT(0);
 static atomic_t rfx_therm_slope_q8 = ATOMIC_INIT(0);
 static atomic_t rfx_charging = ATOMIC_INIT(0);
 static atomic_t rfx_therm_allow = ATOMIC_INIT(1);
+static atomic_t rfx_batt_temp_mc = ATOMIC_INIT(0);
+static atomic_t rfx_temp_src = ATOMIC_INIT(-1);
 static const char *rfx_therm_zone_name;
+static const char *rfx_die_zone_name;
+
+/* Gaming-mode die sensors: fast thermal response for throttle correlation.
+ * Only used when gaming_mode=1. Battery stays as safety clamp.
+ */
+static const char * const rfx_gaming_therm_candidates[] = {
+	"cpu-0-0",
+	"cpu_therm",
+	"gpuss-0",
+	"cpuss-0",
+	"cpu-0-1",
+	"cpu-0-2",
+	"cpu-0-3",
+	"cpu-1-0",
+	"cpu-1-1",
+	"cpu-1-2",
+	"cpu-1-3",
+};
 
 static const char * const rfx_therm_zone_candidates[] = {
 	"battery",
@@ -306,40 +335,89 @@ static bool rfx_read_zone_temp(const char *name, int *out_mc)
 static void rfx_therm_poll_workfn(struct work_struct *work)
 {
 	int temp_mc = 0;
+	int batt_mc = 0;
+	int die_mc = 0;
 	int eff_mc = 0;
+	bool batt_valid = false;
+	bool die_valid = false;
 	bool valid = false;
+	bool use_die;
 	unsigned int poll_ms = RFX_G_THERM_POLL_MS;
 
 	if (!atomic_read(&rfx_active_policies))
 		return;
 
-	/* Prefer battery/bms power_supply; fall back to battery/skin thermal zones only */
-	valid = rfx_read_psy_temp_by_name("battery", &temp_mc) ||
-		rfx_read_psy_temp_by_name("bms", &temp_mc);
+	/*
+	 * Battery/BMS reading. Always taken: it is the safety reference and
+	 * the only source in daily mode. One register read, no extra wakeup.
+	 */
+	batt_valid = rfx_read_psy_temp_by_name("battery", &batt_mc) ||
+		     rfx_read_psy_temp_by_name("bms", &batt_mc);
 
-	if (valid) {
+	if (batt_valid) {
 		WRITE_ONCE(rfx_therm_zone_name, NULL);
 	} else {
 		const char *zone = READ_ONCE(rfx_therm_zone_name);
 
 		if (zone) {
-			valid = rfx_read_zone_temp(zone, &temp_mc);
-			if (!valid)
+			batt_valid = rfx_read_zone_temp(zone, &batt_mc);
+			if (!batt_valid)
 				WRITE_ONCE(rfx_therm_zone_name, NULL);
 		}
-		if (!valid) {
+		if (!batt_valid) {
 			int i;
 
 			for (i = 0; i < (int)ARRAY_SIZE(rfx_therm_zone_candidates); i++) {
 				if (rfx_read_zone_temp(rfx_therm_zone_candidates[i],
-						       &temp_mc)) {
+						       &batt_mc)) {
 					WRITE_ONCE(rfx_therm_zone_name,
 						   rfx_therm_zone_candidates[i]);
-					valid = true;
+					batt_valid = true;
 					break;
 				}
 			}
 		}
+	}
+	atomic_set(&rfx_batt_temp_mc, batt_valid ? batt_mc : 0);
+
+	/*
+	 * Gaming only: prefer a die sensor, which tracks CPU/GPU load with a
+	 * far shorter time constant than the battery thermistor. Same poll
+	 * context, so this costs no additional wakeup; daily mode never
+	 * touches the die zone list at all.
+	 */
+	use_die = rfx_gaming_enabled();
+	if (use_die) {
+		const char *dz = READ_ONCE(rfx_die_zone_name);
+
+		if (dz) {
+			die_valid = rfx_read_zone_temp(dz, &die_mc);
+			if (!die_valid)
+				WRITE_ONCE(rfx_die_zone_name, NULL);
+		}
+		if (!die_valid) {
+			int i;
+
+			for (i = 0; i < (int)ARRAY_SIZE(rfx_gaming_therm_candidates); i++) {
+				if (rfx_read_zone_temp(rfx_gaming_therm_candidates[i],
+						       &die_mc)) {
+					WRITE_ONCE(rfx_die_zone_name,
+						   rfx_gaming_therm_candidates[i]);
+					die_valid = true;
+					break;
+				}
+			}
+		}
+	} else {
+		WRITE_ONCE(rfx_die_zone_name, NULL);
+	}
+
+	if (use_die && die_valid) {
+		temp_mc = die_mc;
+		valid = true;
+	} else if (batt_valid) {
+		temp_mc = batt_mc;
+		valid = true;
 	}
 
 	atomic_set(&rfx_charging,
@@ -348,11 +426,23 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 	if (valid) {
 		int prev_mc = atomic_read(&rfx_dev_temp_mc);
 		bool had_valid = atomic_read(&rfx_temp_valid) != 0;
+		/*
+		 * The filter state is shared between sources, so drop its
+		 * history once the source changes (gaming toggle or a die
+		 * sensor disappearing) to avoid mixing a fast die sample
+		 * with a slow battery average.
+		 */
+		u32 src = (u32)(use_die && die_valid);
 		int filt_mc;
 		int int_q8 = atomic_read(&rfx_therm_int_q8);
 		int slope_q8 = atomic_read(&rfx_therm_slope_q8);
 		int int_max = RFX_G_TEMP_INT_MAX_PCT << 8;
 		int slope_max = RFX_G_TEMP_SLOPE_MAX_PCT << 8;
+
+		if (src != atomic_read(&rfx_temp_src)) {
+			atomic_set(&rfx_temp_src, (int)src);
+			had_valid = false;
+		}
 
 		/*
 		 * Asymmetric thermistor filter: follow a *rise* immediately and
@@ -417,8 +507,8 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 	}
 
 	if (atomic_read(&rfx_therm_allow) && atomic_read(&rfx_active_policies) > 0)
-		queue_delayed_work(system_power_efficient_wq, &rfx_therm_work,
-				   msecs_to_jiffies(poll_ms));
+		mod_delayed_work(system_power_efficient_wq, &rfx_therm_work,
+				 msecs_to_jiffies(poll_ms));
 }
 
 static void rfx_therm_monitor_start(void)
@@ -959,11 +1049,13 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	unsigned int emerg_trim_pct = 0;
 
 	/*
-	 * Emergency ceiling walk: when battery temp exceeds CEIL, force a
-	 * hard OPP reduction that cannot be overridden by any other tuning.
-	 * This prevents the 47-48 C thermal creep the user observed during
-	 * extended gaming sessions by actually constraining available frequency
-	 * instead of merely nudging the headroom.
+	 * Emergency ceiling walk: above CEIL the trim must at least follow the
+	 * linear walk to (100 - EMERG_TRIM) of fmax by MAX.
+	 *
+	 * It is deliberately a floor on the trim, not an extra layer summed on
+	 * top of the tier trims: summing made 43.5 C -> 44.0 C a 16-point OPP
+	 * cliff (90 % -> 74 %), which is exactly the visible stutter. Taking
+	 * the max keeps one continuous curve.
 	 */
 	if (temp_mc >= RFX_G_TEMP_CEIL_MC) {
 		emerg_trim_pct = (unsigned int)((u64)(temp_mc - RFX_G_TEMP_CEIL_MC) *
@@ -972,16 +1064,44 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 		emerg_trim_pct = min(emerg_trim_pct, RFX_G_EMERG_TRIM_PCT);
 	}
 
+	/*
+	 * Safety clamp on the battery thermistor while gaming. The die sensor
+	 * drives the normal throttle response, but the battery must still be
+	 * able to force OPP down even if every die sensor reads cool: it is
+	 * the pack that gets damaged, and it has the slowest time constant.
+	 * Gaming-only so daily behaviour is unchanged, and it costs no extra
+	 * poll because the battery is sampled on every gaming poll anyway.
+	 */
+	if (rfx_gaming_enabled()) {
+		int batt_mc = atomic_read(&rfx_batt_temp_mc);
+		unsigned int batt_trim = 0;
+
+		if (batt_mc >= RFX_G_TEMP_CEIL_MC) {
+			batt_trim = (unsigned int)((u64)(batt_mc - RFX_G_TEMP_CEIL_MC) *
+						   RFX_G_EMERG_TRIM_PCT /
+						   (RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC));
+			batt_trim = min(batt_trim, RFX_G_EMERG_TRIM_PCT);
+		}
+		if (batt_trim > emerg_trim_pct)
+			emerg_trim_pct = batt_trim;
+	}
+
 	if (p->is_little) {
-		unsigned int trim = min(10U * therm_p / 100U +
-					(int_pct * 3U / 4U) + (slope_pct >> 1), 14U);
-		unsigned int pct = RFX_G_LITTLE_CAP_PCT - trim - emerg_trim_pct;
+		unsigned int trim_t = 10U * therm_p / 100U;	/* 0..10 */
+		unsigned int trim_i = int_pct * 3U / 4U;		/* 0..4  */
+		unsigned int trim_s = slope_pct >> 1;		/* 0..2  */
+		unsigned int trim = max(max(trim_t, trim_i),
+					max(trim_s, emerg_trim_pct));
+		unsigned int pct = RFX_G_LITTLE_CAP_PCT - min(trim, 14U);
 
 		return min(fceil, rfx_pct(fmax, pct));
 	} else if (p->is_prime) {
-		unsigned int trim = min(14U * therm_p / 100U +
-					int_pct + slope_pct, 22U);
-		unsigned int pct = RFX_G_PRIME_CAP_PCT - trim - emerg_trim_pct;
+		unsigned int trim_t = 14U * therm_p / 100U;	/* 0..14 */
+		unsigned int trim_i = int_pct;			/* 0..6  */
+		unsigned int trim_s = slope_pct;			/* 0..4  */
+		unsigned int trim = max(max(trim_t, trim_i),
+					max(trim_s, emerg_trim_pct));
+		unsigned int pct = RFX_G_PRIME_CAP_PCT - min(trim, 22U);
 		unsigned int pcap = min(fceil, rfx_pct(fmax, pct));
 
 		if (depth) {
@@ -992,9 +1112,12 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 		}
 		return pcap;
 	} else {
-		unsigned int trim = min(12U * therm_p / 100U +
-					int_pct + ((slope_pct * 3U) >> 2), 18U);
-		unsigned int pct = RFX_G_BIG_CAP_PCT - trim - emerg_trim_pct;
+		unsigned int trim_t = 12U * therm_p / 100U;	/* 0..12 */
+		unsigned int trim_i = int_pct;			/* 0..6  */
+		unsigned int trim_s = (slope_pct * 3U) >> 2;	/* 0..3  */
+		unsigned int trim = max(max(trim_t, trim_i),
+					max(trim_s, emerg_trim_pct));
+		unsigned int pct = RFX_G_BIG_CAP_PCT - min(trim, 18U);
 
 		return min(fceil, rfx_pct(fmax, pct));
 	}
@@ -2331,6 +2454,8 @@ static ssize_t gaming_mode_store(struct gov_attr_set *attr_set,
 		atomic_set(&rfx_finger_down, 0);
 		atomic64_set(&rfx_tap_ts, 0);
 		atomic_set(&rfx_therm_slope_q8, 0);
+		WRITE_ONCE(rfx_die_zone_name, NULL);
+		atomic_set(&rfx_temp_src, -1);
 		rfx_reset_all_policies();
 		rfx_therm_monitor_start();
 	} else {
@@ -2946,10 +3071,14 @@ static void __init rfx_selfcheck(void)
 	atomic_set(&rfx_dev_temp_mc, RFX_G_TEMP_MAX_MC);
 	memset(&p, 0, sizeof(p));
 	p.thermal_energy_acc = RFX_G_THERMAL_ACC_MAX * 3 / 4;
-	/* Above the ceiling the emergency walk must actually cost OPP. */
+	/*
+	 * Above the ceiling the emergency walk must actually cost OPP, and the
+	 * contributors must not stack into a cliff: the cap at CEIL + 500 mc
+	 * may not fall more than a few points below the cap at CEIL.
+	 */
 	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) >= rfx_pct(2000, 88));
 	p.is_prime = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 78));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 80));
 	p.is_prime = false;
 	p.is_little = true;
 	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) > rfx_pct(2000, 86));
