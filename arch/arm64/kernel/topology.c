@@ -322,7 +322,7 @@ static unsigned int arch_scale_freq_ref(int cpu)
  * Upstream 38e480d4fca: report -EOPNOTSUPP when the average frequency
  * cannot be read, so consumers can tell "no data" from a real 0.
  */
-int arch_freq_get_on_cpu(int cpu)
+unsigned int arch_freq_get_on_cpu(int cpu)
 {
 	unsigned long scale;
 

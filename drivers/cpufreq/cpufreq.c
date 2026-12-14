@@ -712,7 +712,7 @@ show_one(scaling_min_freq, min);
 show_one(scaling_max_freq, max);
 
 /* Upstream 38e480d4fca: error return instead of 0 when unsupported. */
-__weak int arch_freq_get_on_cpu(int cpu)
+__weak unsigned int arch_freq_get_on_cpu(int cpu)
 {
 	return -EOPNOTSUPP;
 }

@@ -423,6 +423,11 @@ struct tcp_sock {
 
 	/* BBRv3 congestion control state (dynamically allocated, KMI-safe) */
 	ANDROID_KABI_USE(1, void *bbr_v3_state);
+
+	/* BBRv3 / TCP PLB fields */
+	u32	plb_rehash;
+	u8	fast_ack_mode:2,
+		tlp_orig_data_app_limited:1;
 };
 
 enum tsq_enum {
