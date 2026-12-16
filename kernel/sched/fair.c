@@ -7155,13 +7155,96 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 						cpu_cap == target_cap)
 					continue;
 
-				if (idle)
-					min_exit_lat = idle->exit_latency;
+				/*
+				 * Explicit tier ranking for active foreground LS tasks:
+				 *   Heavy (>=60% max_cap, prefer_prime_ls): Prime > Big > LITTLE
+				 *   Medium (active_boosted_ls):             Big > Prime > LITTLE
+				 * Unboosted light LS tasks prefer lowest exit_lat,
+				 * tie-breaking toward smaller cpu_cap then prev_cpu.
+				 */
+				if (active_boosted_ls) {
+					int cur_tier = 0, best_tier = -1;
+
+					if (cpu_cap > min_pd_cap) {
+						bool is_pref = prefer_prime_ls ?
+							(cpu_cap >= rd->max_cpu_capacity) :
+							(cpu_cap < rd->max_cpu_capacity);
+						bool is_shallow = exit_lat <= 100;
+
+						cur_tier = (is_shallow ? 3 : 1) + (is_pref ? 1 : 0);
+					}
+					if (best_idle_cpu >= 0) {
+						if (target_cap > min_pd_cap) {
+							bool is_pref = prefer_prime_ls ?
+								(target_cap >= rd->max_cpu_capacity) :
+								(target_cap < rd->max_cpu_capacity);
+							bool is_shallow = min_exit_lat <= 100;
+
+							best_tier = (is_shallow ? 3 : 1) + (is_pref ? 1 : 0);
+						} else {
+							best_tier = 0;
+						}
+					}
+
+					if (best_idle_cpu >= 0) {
+						if (cur_tier < best_tier)
+							continue;
+						if (cur_tier == best_tier) {
+							if (exit_lat > min_exit_lat)
+								continue;
+							if (exit_lat == min_exit_lat) {
+								if (cur_tier > 0 ?
+								    (prefer_prime_ls ? (cpu_cap < target_cap) : (cpu_cap > target_cap)) :
+								    (cpu_cap < target_cap))
+									continue;
+								if (cpu_cap == target_cap &&
+								    cpu != prev_cpu &&
+								    best_idle_cpu == prev_cpu)
+									continue;
+							}
+						}
+					}
+				}
+
+				min_exit_lat = exit_lat;
 				target_cap = cpu_cap;
 				best_idle_cpu = cpu;
-			} else if (spare_cap > max_spare_cap_ls) {
-				max_spare_cap_ls = spare_cap;
-				max_spare_cap_cpu_ls = cpu;
+			} else {
+				unsigned long cur_cap = capacity_orig_of(cpu);
+				bool take_ls = false;
+
+				/*
+				 * When all fitting CPUs are busy, rank preferred
+				 * tier (Big > Prime for medium, Prime > Big for
+				 * heavy) ahead of raw spare capacity so Prime
+				 * does not absorb every busy wakeup and overheat.
+				 */
+				if (max_spare_cap_cpu_ls < 0) {
+					take_ls = true;
+				} else if (active_boosted_ls) {
+					bool cur_non_little = cur_cap > min_pd_cap;
+					bool best_non_little = max_spare_cap_ls_cap > min_pd_cap;
+
+					if (cur_non_little != best_non_little) {
+						take_ls = cur_non_little;
+					} else if (cur_non_little && cur_cap != max_spare_cap_ls_cap) {
+						take_ls = prefer_prime_ls ?
+							(cur_cap > max_spare_cap_ls_cap) :
+							(cur_cap < max_spare_cap_ls_cap);
+					} else if (spare_cap > max_spare_cap_ls) {
+						take_ls = true;
+					} else if (spare_cap == max_spare_cap_ls &&
+						   cpu == prev_cpu) {
+						take_ls = true;
+					}
+				}
+
+				if (take_ls) {
+					max_spare_cap_ls = spare_cap;
+					max_spare_cap_ls_cap = cur_cap;
+					max_spare_cap_cpu_ls = cpu;
+				}
+>>>>>>> 162bcd63983a (sched/cpuidle: Fix BORE cgroup PELT, PSI cgroup work, s2idle QoS, and invalid idle index IRQ leak)
 			}
 		}
 
