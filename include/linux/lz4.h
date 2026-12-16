@@ -656,7 +656,7 @@ static inline LZ4_stream_t *LZ4_initStream(void *buffer, size_t size)
 static inline int LZ4_compress_fast_extState_fastReset(void *state, const char *src, char *dst,
 						       int srcSize, int dstCapacity, int acceleration)
 {
-	return LZ4_compress_fast_extState(state, src, dst, srcSize, dstCapacity, acceleration);
+	return LZ4_compress_fast(src, dst, srcSize, dstCapacity, acceleration, state);
 }
 
 #endif
