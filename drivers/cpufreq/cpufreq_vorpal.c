@@ -166,6 +166,7 @@ static inline unsigned long sched_cpu_util(int cpu)
 #define RFX_G_DIE_START_MC		75000
 #define RFX_G_DIE_FULL_MC		92000
 #define RFX_G_DIE_TRIM_PCT		8
+#define RFX_G_DIE_VALID_MAX_MC		125000
 #define RFX_G_TEMP_VALID_MIN_MC		(-20000)
 #define RFX_G_TEMP_VALID_MAX_MC		80000
 
@@ -336,7 +337,7 @@ static bool rfx_read_psy_temp_by_name(const char *name, int *out_mc)
 	return true;
 }
 
-static bool rfx_read_zone_temp(const char *name, int *out_mc)
+static bool rfx_read_zone_temp(const char *name, int *out_mc, int max_valid_mc)
 {
 	struct thermal_zone_device *tz;
 	int temp = 0;
@@ -346,7 +347,7 @@ static bool rfx_read_zone_temp(const char *name, int *out_mc)
 		return false;
 	if (thermal_zone_get_temp(tz, &temp))
 		return false;
-	if (temp < RFX_G_TEMP_VALID_MIN_MC || temp > RFX_G_TEMP_VALID_MAX_MC)
+	if (temp < RFX_G_TEMP_VALID_MIN_MC || temp > max_valid_mc)
 		return false;
 	*out_mc = temp;
 	return true;
@@ -379,7 +380,8 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		const char *zone = READ_ONCE(rfx_therm_zone_name);
 
 		if (zone) {
-			batt_valid = rfx_read_zone_temp(zone, &batt_mc);
+			batt_valid = rfx_read_zone_temp(zone, &batt_mc,
+							RFX_G_TEMP_VALID_MAX_MC);
 			if (!batt_valid)
 				WRITE_ONCE(rfx_therm_zone_name, NULL);
 		}
@@ -388,7 +390,8 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 
 			for (i = 0; i < (int)ARRAY_SIZE(rfx_therm_zone_candidates); i++) {
 				if (rfx_read_zone_temp(rfx_therm_zone_candidates[i],
-						       &batt_mc)) {
+						       &batt_mc,
+						       RFX_G_TEMP_VALID_MAX_MC)) {
 					WRITE_ONCE(rfx_therm_zone_name,
 						   rfx_therm_zone_candidates[i]);
 					batt_valid = true;
@@ -406,7 +409,8 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		const char *dz = READ_ONCE(rfx_die_zone_name);
 
 		if (dz) {
-			die_valid = rfx_read_zone_temp(dz, &die_mc);
+			die_valid = rfx_read_zone_temp(dz, &die_mc,
+						       RFX_G_DIE_VALID_MAX_MC);
 			if (!die_valid)
 				WRITE_ONCE(rfx_die_zone_name, NULL);
 		}
@@ -415,7 +419,8 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 
 			for (i = 0; i < (int)ARRAY_SIZE(rfx_gaming_therm_candidates); i++) {
 				if (rfx_read_zone_temp(rfx_gaming_therm_candidates[i],
-						       &die_mc)) {
+						       &die_mc,
+						       RFX_G_DIE_VALID_MAX_MC)) {
 					WRITE_ONCE(rfx_die_zone_name,
 						   rfx_gaming_therm_candidates[i]);
 					die_valid = true;
@@ -1417,6 +1422,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			p->floor_gated = false;
 			p->gate_exit_since_ns = 0;
 		} else if (demand_pct < RFX_G_FLOOR_GATE_PCT) {
+			p->gate_exit_since_ns = 0;
 			if (!p->gate_low_since_ns)
 				p->gate_low_since_ns = time;
 			else if (rfx_elapsed(time, p->gate_low_since_ns) >=
@@ -1431,8 +1437,10 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 				if (!p->gate_exit_since_ns)
 					p->gate_exit_since_ns = time;
 				else if (rfx_elapsed(time, p->gate_exit_since_ns) >=
-					 (u64)RFX_G_GATE_EXIT_DWELL_MS * NSEC_PER_MSEC)
+					 (u64)RFX_G_GATE_EXIT_DWELL_MS * NSEC_PER_MSEC) {
 					p->floor_gated = false;
+					p->gate_exit_since_ns = 0;
+				}
 			}
 		}
 
@@ -1534,20 +1542,27 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 					freq = p->cruise_freq;
 			} else if (p->cruise_freq) {
 				/*
-				 * Cruise window expired: glide the plateau down in paced
-				 * steps and actually apply it to freq so release never
-				 * creates a square-wave drop and snap-back jitter.
+				 * Cruise window expired: glide downward only and clear
+				 * cruise_freq once freq catches up so light boosts
+				 * never latch cruise_freq upward while idle.
 				 */
-				if (rfx_elapsed(time, p->cruise_hold_end_ns) >=
-				    RFX_G_CRUISE_HOLD_STEP_NS) {
-					p->cruise_hold_end_ns = time;
-					if (p->cruise_freq > freq + glide)
-						p->cruise_freq -= glide;
-					else
-						p->cruise_freq = freq;
+				if (p->cruise_freq <= freq) {
+					p->cruise_freq = 0;
+					p->cruise_hold_end_ns = 0;
+				} else {
+					if (rfx_elapsed(time, p->cruise_hold_end_ns) >=
+					    RFX_G_CRUISE_HOLD_STEP_NS) {
+						p->cruise_hold_end_ns = time;
+						if (p->cruise_freq > freq + glide) {
+							p->cruise_freq -= glide;
+						} else {
+							p->cruise_freq = 0;
+							p->cruise_hold_end_ns = 0;
+						}
+					}
+					if (freq < p->cruise_freq)
+						freq = p->cruise_freq;
 				}
-				if (freq < p->cruise_freq)
-					freq = p->cruise_freq;
 			}
 
 			/* Suppress small downward OPP ping-pong while below eff_cap */
@@ -2854,6 +2869,7 @@ static int rfx_start(struct cpufreq_policy *policy)
 	u64 now = sched_clock();
 
 	bool prev_prime = p->is_prime, prev_little = p->is_little;
+	bool list_was_empty;
 
 	max_cap = arch_scale_cpu_capacity(cpumask_first(policy->cpus));
 	rfx_classify_cap(max_cap, &p->is_little, &p->is_prime);
@@ -2895,6 +2911,7 @@ static int rfx_start(struct cpufreq_policy *policy)
 	}
 
 	spin_lock_irqsave(&rfx_policy_list_lock, flags);
+	list_was_empty = list_empty(&rfx_policy_list);
 	list_add(&p->gov_node, &rfx_policy_list);
 	atomic_inc(&rfx_active_policies);
 	/* Refresh tier classification once late policies finish probing and
@@ -2941,6 +2958,12 @@ static int rfx_start(struct cpufreq_policy *policy)
 		cpufreq_add_update_util_hook(cpu,
 			&per_cpu_ptr(&rfx_cpu, cpu)->update_util, rfx_update);
 	}
+	if (list_was_empty) {
+		mutex_lock(&rfx_gaming_mode_lock);
+		if (rfx_gaming_enabled())
+			rfx_gaming_qos_update(true);
+		mutex_unlock(&rfx_gaming_mode_lock);
+	}
 	rfx_therm_monitor_start();
 	return 0;
 }
@@ -2965,8 +2988,12 @@ static void rfx_stop(struct cpufreq_policy *policy)
 	list_now_empty = list_empty(&rfx_policy_list);
 	spin_unlock_irqrestore(&rfx_policy_list_lock, flags);
 
-	if (list_now_empty)
+	if (list_now_empty) {
+		mutex_lock(&rfx_gaming_mode_lock);
+		rfx_gaming_qos_update(false);
+		mutex_unlock(&rfx_gaming_mode_lock);
 		rfx_therm_monitor_stop();
+	}
 
 	if (!policy->fast_switch_enabled) {
 		irq_work_sync(&p->irq_work);
@@ -3444,10 +3471,6 @@ static void __exit vorpal_gov_exit(void)
 {
 	atomic_set(&rfx_therm_allow, 0);
 	unregister_pm_notifier(&rfx_pm_nb);
-	if (rfx_gaming_qos_registered) {
-		rfx_gaming_qos_registered = false;
-		cpu_latency_qos_remove_request(&rfx_gaming_qos_req);
-	}
 #ifdef CONFIG_INPUT
 	if (rfx_input_registered) {
 		input_unregister_handler(&rfx_input_handler);
@@ -3455,6 +3478,12 @@ static void __exit vorpal_gov_exit(void)
 	}
 #endif
 	cpufreq_unregister_governor(&vorpal_gov);
+	mutex_lock(&rfx_gaming_mode_lock);
+	if (rfx_gaming_qos_registered) {
+		rfx_gaming_qos_registered = false;
+		cpu_latency_qos_remove_request(&rfx_gaming_qos_req);
+	}
+	mutex_unlock(&rfx_gaming_mode_lock);
 	rfx_therm_monitor_stop();
 }
 
