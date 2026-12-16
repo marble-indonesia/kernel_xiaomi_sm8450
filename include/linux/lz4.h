@@ -646,8 +646,17 @@ int LZ4_decompress_fast_usingDict(const char *source, char *dest,
 	int originalSize, const char *dictStart, int dictSize);
 
 
-LZ4_stream_t *LZ4_initStream(void *buffer, size_t size);
-int LZ4_compress_fast_extState_fastReset(void *state, const char *src, char *dst,
-                                         int srcSize, int dstCapacity, int acceleration);
+static inline LZ4_stream_t *LZ4_initStream(void *buffer, size_t size)
+{
+	memset(buffer, 0, size);
+	LZ4_resetStream((LZ4_stream_t *)buffer);
+	return (LZ4_stream_t *)buffer;
+}
+
+static inline int LZ4_compress_fast_extState_fastReset(void *state, const char *src, char *dst,
+						       int srcSize, int dstCapacity, int acceleration)
+{
+	return LZ4_compress_fast_extState(state, src, dst, srcSize, dstCapacity, acceleration);
+}
 
 #endif
