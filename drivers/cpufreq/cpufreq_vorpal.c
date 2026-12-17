@@ -131,23 +131,44 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_TEMP_SLOPE_START_MC	42500
 #define RFX_G_TEMP_PREBRAKE_MC		43000
 #define RFX_G_TEMP_RECOVER_MC		43300
-#define RFX_G_TEMP_SOFT_MC		43800
-#define RFX_G_TEMP_TARGET_MC		44200
-#define RFX_G_TEMP_COOL_ENTER_MC	44200
-#define RFX_G_TEMP_COOL_EXIT_MC		43200
+#define RFX_G_TEMP_SOFT_MC		43500
+#define RFX_G_TEMP_TARGET_MC		43800
 /*
- * Continuous thermal target ladder: full 100% performance below 43.0 C
- * (peak benchmarks 1700++/4500++ & 400k+ GIPS), gentle smooth hold at
- * 44-45 C, firm guard from 45.0 C and an emergency floor by 46.5 C so the
- * pack never reaches the vendor mi_thermald 46 C freeze.
+ * Continuous thermal target ladder for gaming_mode=1.
+ *
+ * The equilibrium is meant to sit at ~44 C, so the ladder is anchored
+ * there: the curve is still flat below 43.0 C (peak benchmarks), it starts
+ * biting right at 44.0 C, and it keeps climbing all the way to 46.0 C so a
+ * hot pack is driven down instead of merely guarded. The previous ladder
+ * saturating at 45.8 C was the reason a 46 C pack was reachable at all.
  */
-#define RFX_G_TEMP_CEIL_MC		44500
-#define RFX_G_TEMP_MAX_MC		45200
-#define RFX_G_TEMP_HARD_MC		45800
-#define RFX_G_TEMP_PANIC_MC		46800
-#define RFX_G_TEMP_PANIC_TRIM_PCT	45
+#define RFX_G_TEMP_CEIL_MC		44000
+#define RFX_G_TEMP_MAX_MC		44600
+#define RFX_G_TEMP_HARD_MC		45200
+#define RFX_G_TEMP_PANIC_MC		46000
+#define RFX_G_TEMP_PANIC_TRIM_PCT	72
 #define RFX_THERM_RISE_SNAP_MC		1500
-#define RFX_G_MIN_CAP_PCT		52
+/*
+ * 28% keeps the deepest OPP usable: the governor must still be able to
+ * *hold* 44 C, and at 44 C one percent of cap is worth ~0.6 C, so a floor
+ * that is too high leaves the loop with no authority left and it drifts up.
+ */
+#define RFX_G_MIN_CAP_PCT		28
+/*
+ * Thermal-relief thresholds for the floor/cruise paths. They are separate
+ * from the ladder on purpose: driving them from the same curve collapsed
+ * the floors exactly in the 44-45 C band we now operate in, which is the
+ * second oscillator behind the jitter at 45 C.
+ */
+#define RFX_G_TEMP_RELIEF_START_MC	44200
+#define RFX_G_TEMP_RELIEF_FULL_MC	45600
+/*
+ * Control-band centre and integral dead-band. HOLD is the temperature the
+ * loop is meant to sit at; INT_DB freezes the integral term around it so
+ * the controller cannot hunt while the pack is already at target.
+ */
+#define RFX_G_TEMP_HOLD_MC		44000
+#define RFX_G_TEMP_INT_DB_MC		150
 #define RFX_G_TEMP_CHARGE_OFFSET_MC	500
 #define RFX_G_TEMP_CHARGE_START_MC	41500
 #define RFX_G_TEMP_CHARGE_FULL_MC	43000
@@ -198,6 +219,12 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_COOL_EXIT_PCT		82
 #define RFX_G_COOL_STEADY_FLOOR_PCT	40
 #define RFX_G_COOL_DEEP_PCT		55
+/*
+ * Cooling hysteresis is centred on the 44 C hold point with a band wider
+ * than the sensor's own step, so the state cannot flap once per poll.
+ */
+#define RFX_G_COOL_ENTER_HYST_MC	44100
+#define RFX_G_COOL_EXIT_HYST_MC		43700
 
 /* Gaming demand-adaptive flat cruise lock & anti-hunting deadband */
 #define RFX_G_CRUISE_ARM_PCT		36
@@ -213,6 +240,15 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_CAP_FALL_PCT		2
 #define RFX_G_CAP_WARM_FALL_PCT		3
 #define RFX_G_CAP_HARD_FALL_PCT		4
+/*
+ * Near the 44 C hold point the OPP budget must move in steps smaller than
+ * the target band, not larger than it: at 44 C one percent of cap is worth
+ * ~0.6 C, so a 1-2% step overshoots the band and the loop limit-cycles.
+ * Fine steps inside +/-0.8 C, coarse ones outside it.
+ */
+#define RFX_G_CAP_FINE_FALL_PCT		1
+#define RFX_G_CAP_FINE_RISE_PCT		1
+#define RFX_G_TEMP_SLEW_FINE_MC		800
 
 #define RFX_EMA_DECAY_PERIOD_NS		250000
 #define RFX_EMA_GAMING_DIVISOR		128
@@ -489,20 +525,37 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		}
 		atomic_set(&rfx_therm_slope_q8, clamp(slope_q8, 0, slope_max));
 
-		if (eff_mc >= RFX_G_TEMP_HARD_MC)
-			int_q8 += 256;
-		else if (eff_mc >= RFX_G_TEMP_CEIL_MC)
-			int_q8 += 128;
-		else if (eff_mc >= RFX_G_TEMP_TARGET_MC)
-			int_q8 += 64;
-		else if (eff_mc < RFX_G_TEMP_PREBRAKE_MC)
+		/*
+		 * Integral term with an explicit dead-band and anti-windup.
+		 *
+		 * Without the dead-band it winds at 256 LSB/s above HARD but
+		 * only unwinds at 128 LSB/s below CEIL, so it pins at the
+		 * maximum and keeps the cap depressed long after the pack has
+		 * cooled: that release is the slow sawtooth felt as jitter.
+		 * Inside the band it is frozen, and it never winds further
+		 * once saturated.
+		 */
+		if (eff_mc > RFX_G_TEMP_HOLD_MC - RFX_G_TEMP_INT_DB_MC &&
+		    eff_mc < RFX_G_TEMP_HOLD_MC + RFX_G_TEMP_INT_DB_MC) {
+			/* inside the hold band: no wind, no unwind */
+		} else if (eff_mc >= RFX_G_TEMP_HARD_MC) {
+			if (int_q8 < int_max)
+				int_q8 += 256;
+		} else if (eff_mc >= RFX_G_TEMP_CEIL_MC) {
+			if (int_q8 < int_max)
+				int_q8 += 128;
+		} else if (eff_mc >= RFX_G_TEMP_TARGET_MC) {
+			if (int_q8 < int_max)
+				int_q8 += 64;
+		} else if (eff_mc < RFX_G_TEMP_PREBRAKE_MC) {
 			int_q8 = 0;
-		else if (eff_mc <= RFX_G_TEMP_RECOVER_MC)
+		} else if (eff_mc <= RFX_G_TEMP_RECOVER_MC) {
 			int_q8 -= 256;
-		else if (eff_mc <= RFX_G_TEMP_SOFT_MC)
+		} else if (eff_mc <= RFX_G_TEMP_SOFT_MC) {
 			int_q8 -= 192;
-		else if (eff_mc < RFX_G_TEMP_CEIL_MC)
+		} else {
 			int_q8 -= 128;
+		}
 
 		atomic_set(&rfx_therm_int_q8, clamp(int_q8, 0, int_max));
 	} else {
@@ -555,24 +608,21 @@ static void rfx_therm_monitor_stop(void)
 	atomic_set(&rfx_charging, 0);
 }
 
-/* Piecewise-linear thermal pressure (0..100%) across PREBRAKE..MAX */
+/*
+ * Thermal relief pressure (0..100%) used by the floor, cruise and touch
+ * paths. It is deliberately anchored on the relief band (44.2..45.6 C)
+ * rather than on the cap ladder: these consumers decide how much *floor*
+ * to give back, and driving them from the ladder collapsed the floors
+ * exactly in the 44-45 C band where the governor is supposed to hold.
+ */
 static unsigned int rfx_temp_pressure_pct(int temp_mc)
 {
-	if (temp_mc <= RFX_G_TEMP_PREBRAKE_MC)
+	if (temp_mc <= RFX_G_TEMP_RELIEF_START_MC)
 		return 0;
-	if (temp_mc <= RFX_G_TEMP_SOFT_MC)
-		return (unsigned int)((temp_mc - RFX_G_TEMP_PREBRAKE_MC) * 35 /
-				      (RFX_G_TEMP_SOFT_MC - RFX_G_TEMP_PREBRAKE_MC));
-	if (temp_mc <= RFX_G_TEMP_TARGET_MC)
-		return 35U + (unsigned int)((temp_mc - RFX_G_TEMP_SOFT_MC) * 35 /
-					    (RFX_G_TEMP_TARGET_MC - RFX_G_TEMP_SOFT_MC));
-	if (temp_mc <= RFX_G_TEMP_CEIL_MC)
-		return 70U + (unsigned int)((temp_mc - RFX_G_TEMP_TARGET_MC) * 20 /
-					    (RFX_G_TEMP_CEIL_MC - RFX_G_TEMP_TARGET_MC));
-	if (temp_mc < RFX_G_TEMP_MAX_MC)
-		return 90U + (unsigned int)((temp_mc - RFX_G_TEMP_CEIL_MC) * 10 /
-					    (RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC));
-	return 100U;
+	if (temp_mc >= RFX_G_TEMP_RELIEF_FULL_MC)
+		return 100U;
+	return (unsigned int)((u64)(temp_mc - RFX_G_TEMP_RELIEF_START_MC) * 100 /
+			      (RFX_G_TEMP_RELIEF_FULL_MC - RFX_G_TEMP_RELIEF_START_MC));
 }
 
 struct rfx_tunables {
@@ -1143,7 +1193,7 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	}
 
 	if (p->is_little) {
-		unsigned int trim_t = rfx_temp_trim_pct(eff_therm_mc, 3, 7, 12, 18, 26);
+		unsigned int trim_t = rfx_temp_trim_pct(eff_therm_mc, 6, 15, 23, 32, 40);
 		unsigned int trim_a = acc_p >> 1;
 		unsigned int trim_i = int_pct * 3U / 4U;
 		unsigned int trim_s = slope_pct >> 1;
@@ -1152,7 +1202,7 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 			   max(max(trim_i, trim_s), die_trim));
 		pct = RFX_G_LITTLE_CAP_PCT - min(trim, 100U - RFX_G_MIN_CAP_PCT);
 	} else if (p->is_prime) {
-		unsigned int trim_t = rfx_temp_trim_pct(eff_therm_mc, 7, 16, 25, 34, 45);
+		unsigned int trim_t = rfx_temp_trim_pct(eff_therm_mc, 16, 45, 62, 70, 72);
 		unsigned int trim_a = acc_p;
 		unsigned int trim_i = int_pct;
 		unsigned int trim_s = slope_pct;
@@ -1161,7 +1211,7 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 			   max(max(trim_i, trim_s), die_trim));
 		pct = RFX_G_PRIME_CAP_PCT - min(trim, 100U - RFX_G_MIN_CAP_PCT);
 	} else {
-		unsigned int trim_t = rfx_temp_trim_pct(eff_therm_mc, 5, 12, 19, 26, 36);
+		unsigned int trim_t = rfx_temp_trim_pct(eff_therm_mc, 10, 28, 42, 58, 72);
 		unsigned int trim_a = acc_p;
 		unsigned int trim_i = int_pct;
 		unsigned int trim_s = (slope_pct * 3U) >> 2;
@@ -1274,9 +1324,9 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		{
 			int temp_mc = rfx_effective_temp_mc();
 			bool enter_cool = (filt_fceil_pct < RFX_G_COOL_ENTER_PCT) ||
-					  (temp_mc >= RFX_G_TEMP_COOL_ENTER_MC);
+					  (temp_mc >= RFX_G_COOL_ENTER_HYST_MC);
 			bool exit_cool = (filt_fceil_pct >= RFX_G_COOL_EXIT_PCT) &&
-					 (temp_mc <= RFX_G_TEMP_COOL_EXIT_MC);
+					 (temp_mc <= RFX_G_COOL_EXIT_HYST_MC);
 
 			if (enter_cool && !p->thermal_cooling)
 				p->thermal_cooling = true;
@@ -1340,10 +1390,10 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			int temp_mc = rfx_effective_temp_mc();
 			unsigned int temp_p = rfx_temp_pressure_pct(temp_mc);
 
-			if (temp_mc >= RFX_G_TEMP_COOL_EXIT_MC) {
+			if (temp_mc >= RFX_G_TEMP_RELIEF_START_MC) {
 				unsigned int tdepth = (temp_mc >= RFX_G_TEMP_CEIL_MC) ? 100U :
-					(unsigned int)((temp_mc - RFX_G_TEMP_COOL_EXIT_MC) * 100 /
-						       (RFX_G_TEMP_CEIL_MC - RFX_G_TEMP_COOL_EXIT_MC));
+					(unsigned int)((temp_mc - RFX_G_TEMP_RELIEF_START_MC) * 100 /
+					       (RFX_G_TEMP_CEIL_MC - RFX_G_TEMP_RELIEF_START_MC));
 
 				if (tdepth > depth)
 					depth = tdepth;
@@ -1375,6 +1425,8 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			u64 step_ns = (u64)RFX_G_CAP_SLEW_MS * NSEC_PER_MSEC;
 			int raw_temp_mc = atomic_read(&rfx_batt_temp_mc);
 			int hot_mc = max(rfx_effective_temp_mc(), raw_temp_mc);
+			bool near_hold = hot_mc > RFX_G_TEMP_HOLD_MC - RFX_G_TEMP_SLEW_FINE_MC &&
+					 hot_mc < RFX_G_TEMP_HOLD_MC + RFX_G_TEMP_SLEW_FINE_MC;
 			bool hard_hot = hot_mc >= RFX_G_TEMP_HARD_MC;
 			bool warm_hot = hot_mc >= RFX_G_TEMP_MAX_MC;
 
@@ -1388,7 +1440,8 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 					unsigned int fall_pct = hard_hot ?
 						RFX_G_CAP_HARD_FALL_PCT :
 						(warm_hot ? RFX_G_CAP_WARM_FALL_PCT :
-							    RFX_G_CAP_FALL_PCT);
+						 (near_hold ? RFX_G_CAP_FINE_FALL_PCT :
+							RFX_G_CAP_FALL_PCT));
 					u64 drop = steps * rfx_pct(fmax, fall_pct);
 
 					if (drop >= p->raw_eff_cap - eff_cap) {
@@ -1403,9 +1456,11 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 				u64 steps = rfx_elapsed(time, p->raw_eff_cap_ns) / step_ns;
 
 				if (steps) {
-					unsigned int rise_pct = (hot_mc >= 44800) ?
-						RFX_G_CAP_HOT_RISE_PCT :
-						RFX_G_CAP_RISE_PCT;
+					unsigned int rise_pct = near_hold ?
+						RFX_G_CAP_FINE_RISE_PCT :
+						((hot_mc >= 44800) ?
+							RFX_G_CAP_HOT_RISE_PCT :
+							RFX_G_CAP_RISE_PCT);
 					u64 rise = steps * rfx_pct(fmax, rise_pct);
 
 					if (rise >= eff_cap - p->raw_eff_cap) {
@@ -3288,12 +3343,11 @@ static void __init rfx_selfcheck(void)
 		rfx_pct(2000, RFX_G_BIG_CAP_PCT));
 
 	WARN_ON(rfx_temp_pressure_pct(0) != 0);
-	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_PREBRAKE_MC) != 0);
-	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_SOFT_MC) != 35);
-	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_TARGET_MC) != 70);
-	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_CEIL_MC) != 90);
-	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_MAX_MC) != 100);
-	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_MAX_MC + 5000) != 100);
+	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_RELIEF_START_MC) != 0);
+	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_RELIEF_FULL_MC) != 100);
+	WARN_ON(rfx_temp_pressure_pct(RFX_G_TEMP_RELIEF_FULL_MC + 5000) != 100);
+	WARN_ON(rfx_temp_pressure_pct((RFX_G_TEMP_RELIEF_START_MC +
+				       RFX_G_TEMP_RELIEF_FULL_MC) / 2) != 50);
 
 	atomic_set(&rfx_charging, 0);
 	atomic_set(&rfx_temp_valid, 1);
@@ -3575,11 +3629,18 @@ static int __init vorpal_gov_init(void)
 	BUILD_BUG_ON(RFX_G_TEMP_MAX_MC >= RFX_G_TEMP_HARD_MC);
 	BUILD_BUG_ON(RFX_G_TEMP_HARD_MC >= RFX_G_TEMP_PANIC_MC);
 	BUILD_BUG_ON(RFX_G_TEMP_PANIC_TRIM_PCT > 100);
-	BUILD_BUG_ON(RFX_G_MIN_CAP_PCT < 50 || RFX_G_MIN_CAP_PCT >= 100);
+	BUILD_BUG_ON(RFX_G_MIN_CAP_PCT < 1 || RFX_G_MIN_CAP_PCT >= 100);
+	BUILD_BUG_ON(RFX_G_TEMP_HOLD_MC <= RFX_G_TEMP_PREBRAKE_MC);
+	BUILD_BUG_ON(RFX_G_TEMP_HOLD_MC - RFX_G_TEMP_INT_DB_MC < RFX_G_TEMP_PREBRAKE_MC);
+	BUILD_BUG_ON(RFX_G_TEMP_HOLD_MC + RFX_G_TEMP_INT_DB_MC > RFX_G_TEMP_PANIC_MC);
+	BUILD_BUG_ON(RFX_G_TEMP_SLEW_FINE_MC < RFX_G_TEMP_INT_DB_MC);
+	BUILD_BUG_ON(RFX_G_CAP_FINE_FALL_PCT > RFX_G_CAP_FALL_PCT);
+	BUILD_BUG_ON(RFX_G_CAP_FINE_RISE_PCT > RFX_G_CAP_RISE_PCT);
+	BUILD_BUG_ON(RFX_G_TEMP_RELIEF_START_MC >= RFX_G_TEMP_RELIEF_FULL_MC);
+	BUILD_BUG_ON(RFX_G_COOL_EXIT_HYST_MC >= RFX_G_COOL_ENTER_HYST_MC);
 	BUILD_BUG_ON(RFX_G_TEMP_CHARGE_START_MC >= RFX_G_TEMP_CHARGE_FULL_MC);
 	BUILD_BUG_ON(!RFX_G_THERM_HOT_POLL_MS ||
 		     RFX_G_THERM_HOT_POLL_MS > RFX_G_THERM_POLL_MS);
-	BUILD_BUG_ON(RFX_G_TEMP_COOL_EXIT_MC >= RFX_G_TEMP_COOL_ENTER_MC);
 
 	pr_info("Vorpal Governor v%s by %s\n", CPUFREQ_VORPAL_VERSION,
 		CPUFREQ_VORPAL_AUTHOR);
