@@ -1324,25 +1324,15 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 	 * checks that inspect uname() output.
 	 */
 	if (uname_spoof_should_spoof()) {
-		const char *rel = uname_spoof_get_release();
-		const char *ver = uname_spoof_get_version();
+		char spoof_rel[__NEW_UTS_LEN + 1] = {};
+		char spoof_ver[__NEW_UTS_LEN + 1] = {};
 
-		if (rel) {
-			char spoof_rel[__NEW_UTS_LEN + 1] = {};
-
-			strscpy(spoof_rel, rel, sizeof(spoof_rel));
-			if (copy_to_user(name->release, spoof_rel,
-					 sizeof(spoof_rel)))
-				return -EFAULT;
-		}
-		if (ver) {
-			char spoof_ver[__NEW_UTS_LEN + 1] = {};
-
-			strscpy(spoof_ver, ver, sizeof(spoof_ver));
-			if (copy_to_user(name->version, spoof_ver,
-					 sizeof(spoof_ver)))
-				return -EFAULT;
-		}
+		if (uname_spoof_copy_release(spoof_rel, sizeof(spoof_rel)) &&
+		    copy_to_user(name->release, spoof_rel, sizeof(spoof_rel)))
+			return -EFAULT;
+		if (uname_spoof_copy_version(spoof_ver, sizeof(spoof_ver)) &&
+		    copy_to_user(name->version, spoof_ver, sizeof(spoof_ver)))
+			return -EFAULT;
 	}
 #endif
 	return 0;
@@ -1371,25 +1361,15 @@ SYSCALL_DEFINE1(uname, struct old_utsname __user *, name)
 		return -EFAULT;
 #ifdef CONFIG_UNAME_SPOOF
 	if (uname_spoof_should_spoof()) {
-		const char *rel = uname_spoof_get_release();
-		const char *ver = uname_spoof_get_version();
+		char spoof_rel[__NEW_UTS_LEN + 1] = {};
+		char spoof_ver[__NEW_UTS_LEN + 1] = {};
 
-		if (rel) {
-			char spoof_rel[__NEW_UTS_LEN + 1] = {};
-
-			strscpy(spoof_rel, rel, sizeof(spoof_rel));
-			if (copy_to_user(name->release, spoof_rel,
-					 sizeof(spoof_rel)))
-				return -EFAULT;
-		}
-		if (ver) {
-			char spoof_ver[__NEW_UTS_LEN + 1] = {};
-
-			strscpy(spoof_ver, ver, sizeof(spoof_ver));
-			if (copy_to_user(name->version, spoof_ver,
-					 sizeof(spoof_ver)))
-				return -EFAULT;
-		}
+		if (uname_spoof_copy_release(spoof_rel, sizeof(spoof_rel)) &&
+		    copy_to_user(name->release, spoof_rel, sizeof(spoof_rel)))
+			return -EFAULT;
+		if (uname_spoof_copy_version(spoof_ver, sizeof(spoof_ver)) &&
+		    copy_to_user(name->version, spoof_ver, sizeof(spoof_ver)))
+			return -EFAULT;
 	}
 #endif
 	return 0;
@@ -1418,6 +1398,19 @@ SYSCALL_DEFINE1(olduname, struct oldold_utsname __user *, name)
 		return -EFAULT;
 	if (override_release(name->release, sizeof(name->release)))
 		return -EFAULT;
+#ifdef CONFIG_UNAME_SPOOF
+	if (uname_spoof_should_spoof()) {
+		char spoof_rel[__OLD_UTS_LEN + 1] = {};
+		char spoof_ver[__OLD_UTS_LEN + 1] = {};
+
+		if (uname_spoof_copy_release(spoof_rel, sizeof(spoof_rel)) &&
+		    copy_to_user(name->release, spoof_rel, sizeof(spoof_rel)))
+			return -EFAULT;
+		if (uname_spoof_copy_version(spoof_ver, sizeof(spoof_ver)) &&
+		    copy_to_user(name->version, spoof_ver, sizeof(spoof_ver)))
+			return -EFAULT;
+	}
+#endif
 	return 0;
 }
 #endif

@@ -225,6 +225,26 @@ config UNAME_SPOOF_VERSION
 	  Example: #1 SMP PREEMPT Mon Jul 27 19:07:03 UTC 2026
 	  Can be changed at runtime via /sys/kernel/uname_spoof/version.
 
+config UNAME_SPOOF_COMPILER
+	string "Spoofed /proc/version build host and compiler string"
+	depends on UNAME_SPOOF
+	default ""
+	help
+	  Replacement for "(compile_by@compile_host) (compiler)" in
+	  /proc/version for spoofed processes. Leave empty to keep
+	  the real compiler banner.
+
+config UNAME_SPOOF_ALL_APPS
+	bool "Spoof uname for all Android user apps (app UID >= 10000)"
+	depends on UNAME_SPOOF
+	default y
+	help
+	  Automatically spoof uname(), /proc/version, and UTS sysctls for
+	  all Android user applications and isolated processes
+	  (uid % 100000 >= 10000), while system services (Settings /
+	  About Phone, UID 1000) and adb shell/root keep seeing the real
+	  kernel. Toggleable at runtime via /sys/kernel/uname_spoof/spoof_apps.
+
 config BUILD_SALT
 	string "Build ID Salt"
 	default ""
