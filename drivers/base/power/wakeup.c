@@ -710,8 +710,9 @@ static bool check_for_block(struct wakeup_source *ws, bool hard)
 static bool wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 {
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
-	if (check_for_block(ws, hard))	// AP: check if wakelock is on wakelock blocker list
-		return true;
+	/* AP: a wakelock on the blocker list is neither counted nor activated */
+	if (check_for_block(ws))
+		return;
 #endif
 	ws->event_count++;
 	/* This is racy, but the counter is approximate anyway. */
@@ -725,8 +726,6 @@ static bool wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 	 * aborted an in-flight suspend or woke the system from s2idle. */
 	if (hard)
 		pm_system_wakeup();
-
-	return false;
 }
 
 /**
@@ -1020,13 +1019,13 @@ void pm_print_active_wakeup_sources(void)
 	srcuidx = srcu_read_lock(&wakeup_srcu);
 	list_for_each_entry_rcu_locked(ws, &wakeup_sources, entry) {
 		if (ws->active) {
-			pm_pr_dbg("active wakeup source: %s\n", ws->name);
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
-			/* Report path: use the predicate, not check_for_block()
-			 * -- that deactivates the source. */
-			if (!wl_blocker_listed(ws))
+			/* AP: blocked wakelocks do not count as active */
+			if (check_for_block(ws))
+				continue;
 #endif
-				active = 1;
+			pm_pr_dbg("active wakeup source: %s\n", ws->name);
+			active = 1;
 		} else if (!active &&
 			   (!last_activity_ws ||
 			    ktime_to_ns(ws->last_time) >
