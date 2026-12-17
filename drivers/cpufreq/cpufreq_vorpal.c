@@ -166,16 +166,21 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
  * Control-band centre and integral dead-band. HOLD is the temperature the
  * loop is meant to sit at; INT_DB freezes the integral term around it so
  * the controller cannot hunt while the pack is already at target.
+ *
+ * INT_DB must stay wider than the filtered thermistor's own step plus its
+ * noise, otherwise the integrator keeps moving at steady state and every
+ * move shifts the OPP budget by a whole step. The band is 0.7 C wide and
+ * INT_MAX was cut to 2%: at 44 C one percent of cap is worth ~0.6 C, so a
+ * 4% integrator was able to swing the pack by more than 2 C on its own.
  */
 #define RFX_G_TEMP_HOLD_MC		44000
-#define RFX_G_TEMP_INT_DB_MC		150
+#define RFX_G_TEMP_INT_DB_MC		350
+#define RFX_G_TEMP_INT_MAX_PCT		2
 #define RFX_G_TEMP_CHARGE_OFFSET_MC	500
 #define RFX_G_TEMP_CHARGE_START_MC	41500
 #define RFX_G_TEMP_CHARGE_FULL_MC	43000
-#define RFX_G_TEMP_INT_MAX_PCT		4
 #define RFX_G_TEMP_SLOPE_MAX_PCT	3
 #define RFX_G_TEMP_SLOPE_RISE_MC	250
-#define RFX_G_TEMP_SLOPE_FLAT_MC	50
 
 /*
  * Die-sensor pressure (gaming only, gated on battery >= 43.5 C):
@@ -511,15 +516,26 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		atomic_set(&rfx_temp_valid, 1);
 		eff_mc = rfx_effective_temp_mc();
 
-		/* Predictive dT/dt damping in gaming mode slows heat climb before 44C */
+		/*
+		 * Predictive dT/dt damping in gaming mode slows heat climb
+		 * before 44 C.
+		 *
+		 * The derivative must be taken over the SAME filtered trace
+		 * that is stored for the loop. Subtracting a filtered
+		 * previous value from a raw sample measures the filter's own
+		 * lag (always positive while warming), not dT/dt, so the
+		 * term ratcheted to its maximum and stayed there. It is
+		 * also a leaky integrator now: it loses a quarter of its
+		 * value on every poll and is only topped up by a real rise,
+		 * so a stale peak cannot pin the cap for seconds.
+		 */
 		if (rfx_gaming_enabled() && had_valid &&
 		    eff_mc >= RFX_G_TEMP_SLOPE_START_MC) {
-			int rise_mc = temp_mc - prev_mc;
+			int rise_mc = (int)filt_mc - prev_mc;
 
+			slope_q8 -= slope_q8 >> 2;
 			if (rise_mc >= RFX_G_TEMP_SLOPE_RISE_MC)
-				slope_q8 += 192;
-			else if (rise_mc <= RFX_G_TEMP_SLOPE_FLAT_MC)
-				slope_q8 -= 128;
+				slope_q8 += 128;
 		} else {
 			slope_q8 = 0;
 		}
@@ -1171,16 +1187,22 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	unsigned int pct, trim;
 
 	/*
-	 * Battery safety clamp while gaming: unify raw pack temperature into
-	 * the same continuous thermal curve so it never creates a secondary
-	 * step cliff. Die pressure only engages once battery >= SOFT_MC
-	 * (43.8 C) and junction >= 82 C so benchmarks retain 100% peak clocks.
+	 * Battery safety clamp while gaming: unify pack temperature into the
+	 * same continuous thermal curve so it never creates a secondary step
+	 * cliff. Die pressure only engages once battery >= SOFT_MC (43.5 C)
+	 * and junction >= 82 C so benchmarks retain 100% peak clocks.
+	 *
+	 * The raw thermistor is only allowed to override the filtered trace
+	 * once it is genuinely hot (>= HARD). Feeding it in unconditionally
+	 * bypassed the low-pass filter entirely: at 44 C the BIG curve moves
+	 * 36% of cap per degree, so a single 0.1 C ADC step became a ~3.6%
+	 * OPP swing on every poll, which is the jitter felt at 44 C.
 	 */
 	if (rfx_gaming_enabled()) {
 		int batt_mc = atomic_read(&rfx_batt_temp_mc);
 		int die_mc = atomic_read(&rfx_die_temp_mc);
 
-		if (batt_mc > eff_therm_mc)
+		if (batt_mc > eff_therm_mc && batt_mc >= RFX_G_TEMP_HARD_MC)
 			eff_therm_mc = batt_mc;
 
 		if (eff_therm_mc >= RFX_G_TEMP_SOFT_MC &&
@@ -1423,8 +1445,14 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		 */
 		{
 			u64 step_ns = (u64)RFX_G_CAP_SLEW_MS * NSEC_PER_MSEC;
-			int raw_temp_mc = atomic_read(&rfx_batt_temp_mc);
-			int hot_mc = max(rfx_effective_temp_mc(), raw_temp_mc);
+			/*
+			 * Use the filtered trace only. The raw thermistor was
+			 * folded in here with max(), which re-injected the
+			 * 0.1 C ADC steps the low-pass filter exists to
+			 * remove and made the slew controller chase a
+			 * staircase instead of a trend.
+			 */
+			int hot_mc = rfx_effective_temp_mc();
 			bool near_hold = hot_mc > RFX_G_TEMP_HOLD_MC - RFX_G_TEMP_SLEW_FINE_MC &&
 					 hot_mc < RFX_G_TEMP_HOLD_MC + RFX_G_TEMP_SLEW_FINE_MC;
 			bool hard_hot = hot_mc >= RFX_G_TEMP_HARD_MC;
@@ -3634,6 +3662,13 @@ static int __init vorpal_gov_init(void)
 	BUILD_BUG_ON(RFX_G_TEMP_HOLD_MC - RFX_G_TEMP_INT_DB_MC < RFX_G_TEMP_PREBRAKE_MC);
 	BUILD_BUG_ON(RFX_G_TEMP_HOLD_MC + RFX_G_TEMP_INT_DB_MC > RFX_G_TEMP_PANIC_MC);
 	BUILD_BUG_ON(RFX_G_TEMP_SLEW_FINE_MC < RFX_G_TEMP_INT_DB_MC);
+	/*
+	 * The integral dead-band must span at least two 0.1 C thermistor ADC
+	 * steps, or the integrator keeps moving at steady state and every move
+	 * shifts the OPP budget by a whole step (the 44 C jitter).
+	 */
+	BUILD_BUG_ON(RFX_G_TEMP_INT_DB_MC < 200);
+	BUILD_BUG_ON(!RFX_G_TEMP_INT_MAX_PCT || !RFX_G_TEMP_SLOPE_MAX_PCT);
 	BUILD_BUG_ON(RFX_G_CAP_FINE_FALL_PCT > RFX_G_CAP_FALL_PCT);
 	BUILD_BUG_ON(RFX_G_CAP_FINE_RISE_PCT > RFX_G_CAP_RISE_PCT);
 	BUILD_BUG_ON(RFX_G_TEMP_RELIEF_START_MC >= RFX_G_TEMP_RELIEF_FULL_MC);
