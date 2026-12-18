@@ -2191,3 +2191,9 @@ const struct file_operations proc_pid_numa_maps_operations = {
 };
 
 #endif /* CONFIG_NUMA */
+
+__weak bool vorpal_is_gaming_mode(void)
+{
+	return false;
+}
+EXPORT_SYMBOL_GPL(vorpal_is_gaming_mode);
