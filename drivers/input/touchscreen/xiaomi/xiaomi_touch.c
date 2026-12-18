@@ -375,7 +375,9 @@ static int touch_mode_set(enum touch_mode mode, int value)
 	if (!interface || !interface->set_mode_value)
 		return -EFAULT;
 
-	return interface->set_mode_value(interface->private, mode, value);
+	interface->set_mode_value(interface->private, mode, value);
+
+	return 0;
 }
 
 static ssize_t touch_mode_show(struct device *dev,
