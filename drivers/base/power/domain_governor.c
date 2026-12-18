@@ -359,7 +359,7 @@ static bool cpu_power_down_ok(struct dev_pm_domain *pd)
 		return true;
 
 	global_constraint = min(cpu_latency_qos_limit(),
-				cpu_wakeup_latency_qos_limit());
+				cpu_latency_qos_limit());
 	/*
 	 * Find the next wakeup for any of the online CPUs within the PM domain
 	 * and its subdomains. Note, we only need the genpd->cpus, as it already
