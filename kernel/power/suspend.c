@@ -608,7 +608,6 @@ static int enter_state(suspend_state_t state)
 	 * rather than conflicts. Releasing on every exit is safe: a short
 	 * wakeup re-engages on the next entry.
 	 */
-	set_power_suspend_state(POWER_SUSPEND_ACTIVE);
 #endif
 	error = suspend_devices_and_enter(state);
 	pm_restore_gfp_mask();
