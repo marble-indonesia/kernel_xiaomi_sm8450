@@ -712,7 +712,7 @@ static bool wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
 	/* AP: a wakelock on the blocker list is neither counted nor activated */
 	if (check_for_block(ws))
-		return;
+		return true;
 #endif
 	ws->event_count++;
 	/* This is racy, but the counter is approximate anyway. */
@@ -726,6 +726,8 @@ static bool wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 	 * aborted an in-flight suspend or woke the system from s2idle. */
 	if (hard)
 		pm_system_wakeup();
+
+	return false;
 }
 
 /**
