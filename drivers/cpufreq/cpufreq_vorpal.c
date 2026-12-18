@@ -62,6 +62,13 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 					unsigned long max, enum schedutil_type type,
 					struct task_struct *p);
 
+static inline unsigned long sched_cpu_util(int cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
+	return schedutil_cpu_util(cpu, 0, cap, FREQUENCY_UTIL, NULL);
+}
+
+
 /* Daily profile (gaming_mode=0) */
 #define RFX_LITTLE_RATE_US		2000
 #define RFX_LITTLE_UP_US		500
@@ -2504,7 +2511,7 @@ static void rfx_update(struct update_util_data *hook, u64 time,
 		if (committed) {
 			trace_vorpal(rfx_c->cpu, atomic_read(&rfx_gaming),
 				     p->next_freq, p->dbg_demand_pct,
-				     p->dbg_fceil_pct);
+				     p->dbg_fceil_pct, 0, 0, 0);
 
 			if (p->policy->fast_switch_enabled) {
 				cpufreq_driver_fast_switch(p->policy,
