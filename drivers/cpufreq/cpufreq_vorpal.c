@@ -107,9 +107,9 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 /* Gaming profile (gaming_mode=1) */
 #define RFX_FAST_RATE_US		1000
 #define RFX_GAMING_UP_US		0
-#define RFX_GAMING_DOWN_US		4000
-#define RFX_GAMING_DOWN_PCT_PER_2MS	2
-#define RFX_G_MIN_SAMPLE_US_DEFAULT	6000
+#define RFX_GAMING_DOWN_US		10000
+#define RFX_GAMING_DOWN_PCT_PER_2MS	1
+#define RFX_G_MIN_SAMPLE_US_DEFAULT	18000
 
 #define RFX_G_PRIME_FLOOR_PCT		46
 #define RFX_G_BIG_FLOOR_PCT		50
@@ -130,10 +130,10 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_TEMP_SLOPE_START_MC	38000
 #define RFX_G_TEMP_PREBRAKE_MC		40000
 #define RFX_G_TEMP_RECOVER_MC		41000
+#define RFX_G_TEMP_COOL_EXIT_MC		41500
 #define RFX_G_TEMP_SOFT_MC		42000
 #define RFX_G_TEMP_TARGET_MC		43000
 #define RFX_G_TEMP_COOL_ENTER_MC	43000
-#define RFX_G_TEMP_COOL_EXIT_MC		41500
 /*
  * Hysteresis band around the ceiling: enter cooling at CEIL and only leave
  * it a full band cooler, so the cap cannot limit-cycle at nominal 44 C.
@@ -198,14 +198,12 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 
 /* Gaming demand-adaptive flat cruise lock & anti-hunting deadband */
 #define RFX_G_CRUISE_ARM_PCT		36
-#define RFX_G_CRUISE_HOLD_NS		(100 * NSEC_PER_MSEC)
+#define RFX_G_CRUISE_HOLD_NS		(240 * NSEC_PER_MSEC)
 #define RFX_G_CRUISE_HOLD_STEP_NS	(30 * NSEC_PER_MSEC)
 #define RFX_G_CRUISE_DEADBAND_PCT	6
 
-#define RFX_G_CAP_RISE_PCT		4
-
 #define RFX_EMA_DECAY_PERIOD_NS		250000
-#define RFX_EMA_GAMING_DIVISOR		96
+#define RFX_EMA_GAMING_DIVISOR		160
 #define RFX_EMA_DAILY_DIVISOR		6
 #define RFX_EMA_MAX_STEPS		40
 
@@ -1295,14 +1293,6 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		}
 
 		eff_cap = rfx_effective_cap(p, fmax, fceil, depth);
-		/*
-		 * Slew-limit cap recovery: the cap may drop at once (safety) but
-		 * rises by at most CAP_RISE_PCT per evaluation, so a sensor
-		 * oscillating around CEIL cannot flip the OPP budget every poll.
-		 */
-		if (gaming && p->last_eff_cap &&
-		    eff_cap > p->last_eff_cap + rfx_pct(fmax, RFX_G_CAP_RISE_PCT))
-			eff_cap = p->last_eff_cap + rfx_pct(fmax, RFX_G_CAP_RISE_PCT);
 		/* Quantize downward to OPP below 98% so resolve_freq cannot round > eff_cap */
 		if (pol->freq_table && eff_cap < fceil && eff_cap < rfx_pct(fmax, 98)) {
 			int idx = cpufreq_frequency_table_target(pol, eff_cap,
