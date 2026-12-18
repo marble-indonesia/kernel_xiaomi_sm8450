@@ -457,17 +457,15 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		atomic_set(&rfx_therm_slope_q8, clamp(slope_q8, 0, slope_max));
 
 		if (eff_mc >= RFX_G_TEMP_CEIL_MC)
-			int_q8 += 128;
+			int_q8 += 256;
 		else if (eff_mc >= RFX_G_TEMP_TARGET_MC)
-			int_q8 += 64;
+			int_q8 += 96;
 		else if (eff_mc < RFX_G_TEMP_PREBRAKE_MC)
 			int_q8 = 0;
 		else if (eff_mc <= RFX_G_TEMP_RECOVER_MC)
 			int_q8 -= 256;
 		else if (eff_mc <= RFX_G_TEMP_SOFT_MC)
-			int_q8 -= 192;
-		else if (eff_mc < RFX_G_TEMP_CEIL_MC)
-			int_q8 -= 128;
+			int_q8 -= 64;
 
 		atomic_set(&rfx_therm_int_q8, clamp(int_q8, 0, int_max));
 	} else {
@@ -1033,18 +1031,9 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	/* Emergency walk is a floor on the trim, not a sum over the tier trims:
 	 * summing made 43.5->44.0 C a 16-point OPP cliff (the visible stutter). */
 	if (temp_mc >= RFX_G_TEMP_CEIL_MC) {
-		/*
-		 * Quadratic ramp above the ceiling: a linear walk moved 15 OPP
-		 * points per 0.5 C, so a sensor flickering around 44 C flipped
-		 * the whole budget and read as stutter. The square keeps the
-		 * response gentle near the ceiling and still reaches the full
-		 * emergency trim at MAX.
-		 */
-		u64 span = RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC;
-		u64 delta = (u64)(temp_mc - RFX_G_TEMP_CEIL_MC);
-
-		emerg_trim_pct = (unsigned int)(delta * delta * RFX_G_EMERG_TRIM_PCT /
-						(span * span));
+		emerg_trim_pct = (unsigned int)((u64)(temp_mc - RFX_G_TEMP_CEIL_MC) *
+						RFX_G_EMERG_TRIM_PCT /
+						(RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC));
 		emerg_trim_pct = min(emerg_trim_pct, RFX_G_EMERG_TRIM_PCT);
 	}
 
@@ -1058,11 +1047,9 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 		unsigned int batt_trim = 0;
 
 		if (batt_mc >= RFX_G_TEMP_CEIL_MC) {
-			u64 span = RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC;
-			u64 delta = (u64)(batt_mc - RFX_G_TEMP_CEIL_MC);
-
-			batt_trim = (unsigned int)(delta * delta * RFX_G_EMERG_TRIM_PCT /
-						   (span * span));
+			batt_trim = (unsigned int)((u64)(batt_mc - RFX_G_TEMP_CEIL_MC) *
+						   RFX_G_EMERG_TRIM_PCT /
+						   (RFX_G_TEMP_MAX_MC - RFX_G_TEMP_CEIL_MC));
 			batt_trim = min(batt_trim, RFX_G_EMERG_TRIM_PCT);
 		}
 		if (batt_trim > emerg_trim_pct)
