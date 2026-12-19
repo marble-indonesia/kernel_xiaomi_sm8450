@@ -112,9 +112,9 @@ static inline unsigned long sched_cpu_util(int cpu)
 /* Gaming profile (gaming_mode=1) */
 #define RFX_FAST_RATE_US		1000
 #define RFX_GAMING_UP_US		0
-#define RFX_GAMING_DOWN_US		6000
+#define RFX_GAMING_DOWN_US		4000
 #define RFX_GAMING_DOWN_PCT_PER_2MS	2
-#define RFX_G_MIN_SAMPLE_US_DEFAULT	12000
+#define RFX_G_MIN_SAMPLE_US_DEFAULT	6000
 
 #define RFX_G_PRIME_FLOOR_PCT		46
 #define RFX_G_BIG_FLOOR_PCT		50
@@ -150,7 +150,7 @@ static inline unsigned long sched_cpu_util(int cpu)
 #define RFX_G_TEMP_CHARGE_START_MC	38500
 #define RFX_G_TEMP_INT_MAX_PCT		6
 #define RFX_G_TEMP_SLOPE_MAX_PCT	4
-#define RFX_G_TEMP_SLOPE_RISE_MC	200
+#define RFX_G_TEMP_SLOPE_RISE_MC	100
 #define RFX_G_TEMP_SLOPE_FLAT_MC	50
 
 /*
@@ -205,16 +205,12 @@ static inline unsigned long sched_cpu_util(int cpu)
 #define RFX_G_CRUISE_ARM_PCT		36
 #define RFX_G_CRUISE_HOLD_NS		(100 * NSEC_PER_MSEC)
 #define RFX_G_CRUISE_HOLD_STEP_NS	(30 * NSEC_PER_MSEC)
-#define RFX_G_CRUISE_RELAX_NS		(200 * NSEC_PER_MSEC)
 #define RFX_G_CRUISE_DEADBAND_PCT	6
-#define RFX_G_CRUISE_GLIDE_PCT		2
 
-#define RFX_G_CAP_SLEW_MS		100
-#define RFX_G_CAP_RISE_PCT		2
-#define RFX_G_CAP_FALL_PCT		3
+#define RFX_G_CAP_RISE_PCT		4
 
 #define RFX_EMA_DECAY_PERIOD_NS		250000
-#define RFX_EMA_GAMING_DIVISOR		128
+#define RFX_EMA_GAMING_DIVISOR		96
 #define RFX_EMA_DAILY_DIVISOR		6
 #define RFX_EMA_MAX_STEPS		40
 
@@ -416,17 +412,9 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 	/*
 	 * Battery stays primary: thresholds are calibrated for a pack
 	 * thermistor; a SoC junction reads 60-80 C under load and would
-	 * otherwise pin max trim. Low-pass filter the die reading so transient
-	 * 1 Hz junction spikes do not bounce eff_cap across OPPs.
+	 * otherwise pin max trim. The die only adds proactive pressure.
 	 */
-	if (use_die && die_valid) {
-		int prev_die = atomic_read(&rfx_die_temp_mc);
-		int filt_die = prev_die ? ((prev_die * 3 + die_mc) / 4) : die_mc;
-
-		atomic_set(&rfx_die_temp_mc, filt_die);
-	} else {
-		atomic_set(&rfx_die_temp_mc, 0);
-	}
+	atomic_set(&rfx_die_temp_mc, (use_die && die_valid) ? die_mc : 0);
 	if (batt_valid) {
 		temp_mc = batt_mc;
 		valid = true;
@@ -526,7 +514,6 @@ static void rfx_therm_monitor_stop(void)
 	atomic_set(&rfx_therm_int_q8, 0);
 	atomic_set(&rfx_therm_slope_q8, 0);
 	atomic_set(&rfx_dev_temp_mc, 0);
-	atomic_set(&rfx_die_temp_mc, 0);
 	atomic_set(&rfx_charging, 0);
 }
 
@@ -578,8 +565,6 @@ struct rfx_policy {
 	unsigned int max_seen;
 	unsigned int last_fceil;
 	unsigned int last_eff_cap;
-	unsigned int raw_eff_cap;
-	u64 raw_eff_cap_ns;
 
 	struct irq_work irq_work;
 	struct kthread_work work;
@@ -618,7 +603,6 @@ struct rfx_policy {
 	u64 warmup_low_demand_since_ns;
 	unsigned int cruise_freq;
 	u64 cruise_hold_end_ns;
-	u64 cruise_relax_ns;
 	s64 min_sample_ns;
 
 	/* Daily state flags */
@@ -1194,7 +1178,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 				     demand_pct >= 18;
 		bool touch_active = rfx_is_touch_active(time, RFX_G_TOUCH_MS_DEFAULT) ||
 				    finger_active;
-		bool tap_active = rfx_is_tap_active(time, 80);
+		bool tap_active = rfx_is_tap_active(time, 55);
 
 		/* OPP- and concurrency-weighted leaky-bucket thermal energy accumulator */
 		{
@@ -1330,62 +1314,13 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 
 		eff_cap = rfx_effective_cap(p, fmax, fceil, depth);
 		/*
-		 * Time-normalized cap slew applied BEFORE downward OPP
-		 * quantization so recovery never deadlocks when upper OPP
-		 * spacing exceeds the step size. Above CEIL (safety) drops are
-		 * immediate; gentle sub-ceiling changes glide smoothly.
+		 * Slew-limit cap recovery: the cap may drop at once (safety) but
+		 * rises by at most CAP_RISE_PCT per evaluation, so a sensor
+		 * oscillating around CEIL cannot flip the OPP budget every poll.
 		 */
-		{
-			u64 step_ns = (u64)RFX_G_CAP_SLEW_MS * NSEC_PER_MSEC;
-			bool emergency = rfx_effective_temp_mc() >= RFX_G_TEMP_CEIL_MC ||
-					 atomic_read(&rfx_batt_temp_mc) >= RFX_G_TEMP_CEIL_MC;
-
-			if (!p->raw_eff_cap || !p->raw_eff_cap_ns) {
-				p->raw_eff_cap = eff_cap;
-				p->raw_eff_cap_ns = time;
-			} else {
-				if (p->raw_eff_cap > fceil)
-					p->raw_eff_cap = fceil;
-
-				if (eff_cap < p->raw_eff_cap) {
-					if (emergency) {
-						p->raw_eff_cap = eff_cap;
-						p->raw_eff_cap_ns = time;
-					} else {
-						u64 steps = rfx_elapsed(time, p->raw_eff_cap_ns) / step_ns;
-
-						if (steps) {
-							u64 drop = steps * rfx_pct(fmax, RFX_G_CAP_FALL_PCT);
-
-							if (drop >= p->raw_eff_cap - eff_cap) {
-								p->raw_eff_cap = eff_cap;
-								p->raw_eff_cap_ns = time;
-							} else {
-								p->raw_eff_cap -= (unsigned int)drop;
-								p->raw_eff_cap_ns += steps * step_ns;
-							}
-						}
-					}
-				} else if (eff_cap > p->raw_eff_cap) {
-					u64 steps = rfx_elapsed(time, p->raw_eff_cap_ns) / step_ns;
-
-					if (steps) {
-						u64 rise = steps * rfx_pct(fmax, RFX_G_CAP_RISE_PCT);
-
-						if (rise >= eff_cap - p->raw_eff_cap) {
-							p->raw_eff_cap = eff_cap;
-							p->raw_eff_cap_ns = time;
-						} else {
-							p->raw_eff_cap += (unsigned int)rise;
-							p->raw_eff_cap_ns += steps * step_ns;
-						}
-					}
-				} else {
-					p->raw_eff_cap_ns = time;
-				}
-			}
-			eff_cap = min(p->raw_eff_cap, fceil);
-		}
+		if (gaming && p->last_eff_cap &&
+		    eff_cap > p->last_eff_cap + rfx_pct(fmax, RFX_G_CAP_RISE_PCT))
+			eff_cap = p->last_eff_cap + rfx_pct(fmax, RFX_G_CAP_RISE_PCT);
 		/* Quantize downward to OPP below 98% so resolve_freq cannot round > eff_cap */
 		if (pol->freq_table && eff_cap < fceil && eff_cap < rfx_pct(fmax, 98)) {
 			int idx = cpufreq_frequency_table_target(pol, eff_cap,
@@ -1493,35 +1428,11 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		if (!little) {
 			bool active_cruise = raw_demand_pct >= RFX_G_CRUISE_ARM_PCT ||
 					     demand_pct >= RFX_G_CRUISE_ARM_PCT;
-			unsigned int db = rfx_pct(fmax, RFX_G_CRUISE_DEADBAND_PCT);
-			unsigned int glide = rfx_pct(fmax, RFX_G_CRUISE_GLIDE_PCT);
 
 			if (active_cruise) {
 				p->cruise_hold_end_ns = time + RFX_G_CRUISE_HOLD_NS;
-				if (freq >= p->cruise_freq) {
+				if (freq > p->cruise_freq)
 					p->cruise_freq = freq;
-					p->cruise_relax_ns = time;
-				} else if (p->cruise_freq > freq + db) {
-					/*
-					 * Soft downward tracking: prevent a brief
-					 * spike from pinning cruise_freq to eff_cap
-					 * indefinitely during lighter steady play.
-					 */
-					if (!p->cruise_relax_ns) {
-						p->cruise_relax_ns = time;
-					} else if (rfx_elapsed(time, p->cruise_relax_ns) >=
-						   RFX_G_CRUISE_RELAX_NS) {
-						p->cruise_relax_ns = time;
-						if (p->cruise_freq > freq + glide)
-							p->cruise_freq -= glide;
-						else
-							p->cruise_freq = freq;
-					}
-				} else {
-					p->cruise_relax_ns = time;
-				}
-			} else {
-				p->cruise_relax_ns = 0;
 			}
 			if (p->cruise_freq > eff_cap)
 				p->cruise_freq = eff_cap;
@@ -1532,19 +1443,21 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			} else if (p->cruise_freq) {
 				/*
 				 * Cruise window expired: glide the plateau down in paced
-				 * steps and actually apply it to freq so release never
-				 * creates a square-wave drop and snap-back jitter.
+				 * steps instead of snapping to the instantaneous target
+				 * (a square-wave release was itself a periodic V^2*f swing
+				 * and showed up as scroll jitter).
 				 */
+				unsigned int drop = rfx_pct(fmax,
+							    RFX_G_CRUISE_DEADBAND_PCT);
+
 				if (rfx_elapsed(time, p->cruise_hold_end_ns) >=
 				    RFX_G_CRUISE_HOLD_STEP_NS) {
 					p->cruise_hold_end_ns = time;
-					if (p->cruise_freq > freq + glide)
-						p->cruise_freq -= glide;
+					if (p->cruise_freq > freq + drop)
+						p->cruise_freq -= drop;
 					else
 						p->cruise_freq = freq;
 				}
-				if (freq < p->cruise_freq)
-					freq = p->cruise_freq;
 			}
 
 			/* Suppress small downward OPP ping-pong while below eff_cap */
@@ -1556,7 +1469,6 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		} else {
 			p->cruise_freq = 0;
 			p->cruise_hold_end_ns = 0;
-			p->cruise_relax_ns = 0;
 		}
 
 		/* Never step down while executing core has stayed continuously busy */
@@ -1611,8 +1523,6 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		unsigned int cap;
 
 		p->last_eff_cap = 0;
-		p->raw_eff_cap = 0;
-		p->raw_eff_cap_ns = 0;
 
 		if (little) {
 			cap = rfx_pct(fmax, RFX_D_LITTLE_CAP_PCT);
@@ -2420,7 +2330,6 @@ static void rfx_reset_policy_locked(struct rfx_policy *p, bool park)
 	p->ceil_fall_ns = 0;
 	p->cruise_freq = 0;
 	p->cruise_hold_end_ns = 0;
-	p->cruise_relax_ns = 0;
 	p->thermal_energy_acc = 0;
 	p->last_acc_time = 0;
 	p->last_upfreq_time = 0;
@@ -2435,8 +2344,6 @@ static void rfx_reset_policy_locked(struct rfx_policy *p, bool park)
 	p->last_fceil = p->policy->cpuinfo.max_freq ?
 			p->policy->cpuinfo.max_freq : p->policy->max;
 	p->last_eff_cap = 0;
-	p->raw_eff_cap = 0;
-	p->raw_eff_cap_ns = 0;
 	WRITE_ONCE(p->need_freq_update, true);
 #ifdef CONFIG_NO_HZ_COMMON
 	for_each_cpu(cpu, p->policy->cpus)
@@ -2558,7 +2465,6 @@ static ssize_t gaming_mode_store(struct gov_attr_set *attr_set,
 		atomic_set(&rfx_finger_down, 0);
 		atomic64_set(&rfx_tap_ts, 0);
 		atomic_set(&rfx_therm_slope_q8, 0);
-		atomic_set(&rfx_die_temp_mc, 0);
 		WRITE_ONCE(rfx_die_zone_name, NULL);
 		rfx_reset_all_policies();
 		rfx_therm_monitor_start();
@@ -3022,7 +2928,7 @@ static void __init rfx_selfcheck(void)
 	WARN_ON(rfx_ema(1000, 0, t, &ns, true) != 1000);
 
 	ns = t - ((u64)(RFX_EMA_MAX_STEPS + 1) * RFX_EMA_DECAY_PERIOD_NS);
-	WARN_ON(rfx_ema(1000, 0, t, &ns, true) != 748 || ns != t);
+	WARN_ON(rfx_ema(1000, 0, t, &ns, true) != 794 || ns != t);
 
 	ns = t - (20 * NSEC_PER_MSEC);
 	WARN_ON(rfx_ema(1000, 0, t, &ns, false) != 0 || ns != t);
@@ -3377,8 +3283,6 @@ static int __init vorpal_gov_init(void)
 	BUILD_BUG_ON(RFX_G_COOL_PRIME_CAP_PCT <= RFX_G_PRIME_FLOOR_PCT);
 	BUILD_BUG_ON(!RFX_G_CRUISE_ARM_PCT || RFX_G_CRUISE_ARM_PCT >= 100);
 	BUILD_BUG_ON(!RFX_G_CRUISE_HOLD_NS || RFX_G_CRUISE_DEADBAND_PCT >= 25);
-	BUILD_BUG_ON(!RFX_G_CRUISE_GLIDE_PCT || RFX_G_CRUISE_GLIDE_PCT > RFX_G_CRUISE_DEADBAND_PCT);
-	BUILD_BUG_ON(!RFX_G_CAP_SLEW_MS || !RFX_G_CAP_RISE_PCT || !RFX_G_CAP_FALL_PCT);
 	BUILD_BUG_ON(RFX_HEADROOM_DAILY_GATE_LITTLE >= 100 || RFX_HEADROOM_DAILY_GATE_BIG >= 100);
 	BUILD_BUG_ON(RFX_HEADROOM_GAMING_GATE >= 100);
 	BUILD_BUG_ON(RFX_HEADROOM_GAMING_WARM > RFX_HEADROOM_GAMING);
