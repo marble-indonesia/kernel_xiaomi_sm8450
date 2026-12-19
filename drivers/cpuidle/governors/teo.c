@@ -132,16 +132,6 @@ void teo_cpu_set_util_threshold(int cpu, unsigned long util)
 }
 EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold);
 
-static void teo_decay(unsigned int *metric)
-{
-	unsigned int delta = *metric >> DECAY_SHIFT;
-
-	if (delta)
-		*metric -= delta;
-	else
-		*metric = 0;
-}
-
 /**
  * teo_update - Update CPU data after wakeup.
  * @drv: cpuidle driver containing state data.
@@ -188,7 +178,9 @@ static void teo_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 	 * states matching the sleep length and the measured idle duration.
 	 */
 	for (i = 0; i < drv->state_count; i++) {
-		teo_decay(&cpu_data->states[i].early_hits);
+		unsigned int early_hits = cpu_data->states[i].early_hits;
+
+		cpu_data->states[i].early_hits -= early_hits >> DECAY_SHIFT;
 
 		if (drv->states[i].target_residency_ns <= cpu_data->sleep_length_ns) {
 			idx_timer = i;
@@ -206,16 +198,22 @@ static void teo_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 	 * matches the measured idle duration.
 	 */
 	if (idx_timer >= 0) {
-		teo_decay(&cpu_data->states[idx_timer].hits);
-		teo_decay(&cpu_data->states[idx_timer].misses);
+		unsigned int hits = cpu_data->states[idx_timer].hits;
+		unsigned int misses = cpu_data->states[idx_timer].misses;
+
+		hits -= hits >> DECAY_SHIFT;
+		misses -= misses >> DECAY_SHIFT;
 
 		if (idx_timer > idx_hit) {
-			cpu_data->states[idx_timer].misses += PULSE;
+			misses += PULSE;
 			if (idx_hit >= 0)
 				cpu_data->states[idx_hit].early_hits += PULSE;
 		} else {
-			cpu_data->states[idx_timer].hits += PULSE;
+			hits += PULSE;
 		}
+
+		cpu_data->states[idx_timer].misses = misses;
+		cpu_data->states[idx_timer].hits = hits;
 	}
 
 	/*
@@ -439,9 +437,9 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 			 */
 			if (teo_time_ok(avg_ns))
 				duration_ns = avg_ns;
-			if (drv->states[idx].target_residency_ns > avg_ns)
+			if (drv->states[idx].target_residency_ns > duration_ns)
 				idx = teo_find_shallower_state(drv, dev, idx,
-							       avg_ns, false);
+							       duration_ns, false);
 		}
 	}
 
@@ -526,7 +524,7 @@ static int teo_enable_device(struct cpuidle_driver *drv,
 	for (i = 0; i < INTERVALS; i++)
 		cpu_data->intervals[i] = U64_MAX;
 
-	WRITE_ONCE(cpu_data->util_threshold, (arch_scale_cpu_capacity(dev->cpu) * 3) >> 2);
+	WRITE_ONCE(cpu_data->util_threshold, arch_scale_cpu_capacity(dev->cpu) >> 1);
 
 	return 0;
 }
