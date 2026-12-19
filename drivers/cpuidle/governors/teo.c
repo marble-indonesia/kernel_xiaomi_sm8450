@@ -51,7 +51,7 @@
 #include <linux/sched/clock.h>
 #include <linux/tick.h>
 
-extern unsigned long sched_cpu_util(int cpu);
+static inline unsigned long sched_cpu_util(int cpu) { return 0; }
 
 /*
  * The PULSE value is added to metrics when they grow and the DECAY_SHIFT value

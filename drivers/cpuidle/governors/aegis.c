@@ -31,7 +31,7 @@
 
 #include "../cpuidle.h"
 
-extern unsigned long sched_cpu_util(int cpu);
+static inline unsigned long sched_cpu_util(int cpu) { return 0; }
 
 #define AEGIS_VERSION			"0.3"
 
