@@ -51,6 +51,8 @@
 #include <linux/sched/clock.h>
 #include <linux/tick.h>
 
+extern unsigned long sched_cpu_util(int cpu);
+
 /*
  * The PULSE value is added to metrics when they grow and the DECAY_SHIFT value
  * is used for decreasing metrics on a regular basis.
@@ -100,6 +102,7 @@ struct teo_idle_state {
  * @intervals: Saved idle duration values.
  */
 struct teo_cpu {
+	unsigned long util_threshold;
 	u64 time_span_ns;
 	u64 sleep_length_ns;
 	struct teo_idle_state states[CPUIDLE_STATE_MAX];
