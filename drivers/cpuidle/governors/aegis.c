@@ -31,6 +31,8 @@
 
 #include "../cpuidle.h"
 
+extern unsigned long sched_cpu_util(int cpu);
+
 #define AEGIS_VERSION			"0.3"
 
 #define AEGIS_SHIFT			20
