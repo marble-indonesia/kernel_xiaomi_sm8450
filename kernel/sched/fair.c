@@ -4474,17 +4474,7 @@ static inline bool entity_is_long_sleeper(struct sched_entity *se)
 static void
 place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 {
-	u64 vslice, vruntime = avg_vruntime(cfs_rq);
-	s64 lag = 0;
-
-	se->slice = sysctl_sched_min_granularity;
-	if (!initial && entity_is_task(se)) {
-		struct task_struct *tp = task_of(se);
-
-		if (uclamp_boosted(tp) || sched_task_is_fg_protected(tp))
-			se->slice = max_t(u64, sysctl_sched_min_granularity >> 1, 1);
-	}
-	vslice = calc_delta_fair(se->slice, se);
+	u64 vruntime = cfs_rq->min_vruntime;
 
 	/*
 	 * The 'current' period is already promised to the current tasks,
@@ -7173,7 +7163,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				 * tie-breaking toward smaller cpu_cap then prev_cpu.
 				 */
 				if (active_boosted_ls) {
-					bool light_ls = p_util < ((min_pd_cap * 3) / 4);
 					int cur_tier = 0, best_tier = -1;
 
 					if (cpu_cap > min_pd_cap) {
@@ -7182,10 +7171,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 							(cpu_cap < rd->max_cpu_capacity);
 						bool is_shallow = exit_lat <= 100;
 
-						cur_tier = (light_ls && !is_shallow) ?
-							1 : ((is_shallow ? 3 : 1) + (is_pref ? 1 : 0));
-					} else if (light_ls && exit_lat <= 100) {
-						cur_tier = 2;
+						cur_tier = (is_shallow ? 3 : 1) + (is_pref ? 1 : 0);
 					}
 					if (best_idle_cpu >= 0) {
 						if (target_cap > min_pd_cap) {
@@ -7194,10 +7180,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 								(target_cap < rd->max_cpu_capacity);
 							bool is_shallow = min_exit_lat <= 100;
 
-							best_tier = (light_ls && !is_shallow) ?
-								1 : ((is_shallow ? 3 : 1) + (is_pref ? 1 : 0));
+							best_tier = (is_shallow ? 3 : 1) + (is_pref ? 1 : 0);
 						} else {
-							best_tier = (light_ls && min_exit_lat <= 100) ? 2 : 0;
+							best_tier = 0;
 						}
 					}
 
@@ -10780,9 +10765,7 @@ static void nohz_balancer_kick(struct rq *rq)
 	if (done)
 		goto out;
 
-	if (rq->nr_running >= 2 &&
-	    (!sched_energy_enabled() || READ_ONCE(rq->rd->overutilized) ||
-	     rq->nr_running >= 3)) {
+	if (rq->nr_running >= 2) {
 		flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
 		goto out;
 	}
