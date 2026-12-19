@@ -111,16 +111,17 @@ static DEFINE_PER_CPU(struct teo_cpu, teo_cpus);
 
 static bool teo_cpu_is_utilized(int cpu, struct teo_cpu *cpu_data)
 {
-	unsigned long thresh = READ_ONCE(cpu_data->util_threshold);
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
 
-	return thresh ? sched_cpu_util(cpu) > thresh : false;
+	(void)cpu_data;
+	return cap ? sched_cpu_util(cpu) > (cap >> 1) : false;
 }
 
 unsigned long teo_cpu_get_util_threshold(int cpu)
 {
 	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, cpu);
 
-	return READ_ONCE(cpu_data->util_threshold);
+	return cpu_data->util_threshold;
 }
 EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold);
 
@@ -128,7 +129,7 @@ void teo_cpu_set_util_threshold(int cpu, unsigned long util)
 {
 	struct teo_cpu *cpu_data = per_cpu_ptr(&teo_cpus, cpu);
 
-	WRITE_ONCE(cpu_data->util_threshold, util);
+	cpu_data->util_threshold = util;
 }
 EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold);
 
@@ -239,16 +240,12 @@ static bool teo_time_ok(u64 interval_ns)
  */
 static int teo_find_shallower_state(struct cpuidle_driver *drv,
 				    struct cpuidle_device *dev, int state_idx,
-				    u64 duration_ns, bool no_deep)
+				    u64 duration_ns)
 {
 	int i;
 
 	for (i = state_idx - 1; i >= 0; i--) {
 		if (dev->states_usage[i].disable)
-			continue;
-		if (no_deep && i > 0 &&
-		    ((drv->states[i].flags & CPUIDLE_FLAG_TIMER_STOP) ||
-		     drv->states[i].exit_latency_ns > 100000ULL))
 			continue;
 
 		state_idx = i;
@@ -431,15 +428,15 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 			u64 avg_ns = div64_u64(sum, count);
 
 			/*
-			 * Drop misguided teo_time_ok() guard when avg_ns is
-			 * shorter than the candidate state's target residency
-			 * (adapted from upstream a03b2011808a by Rafael J. Wysocki).
+			 * Avoid spending too much time in an idle state that
+			 * would be too shallow.
 			 */
-			if (teo_time_ok(avg_ns))
+			if (teo_time_ok(avg_ns)) {
 				duration_ns = avg_ns;
-			if (drv->states[idx].target_residency_ns > duration_ns)
-				idx = teo_find_shallower_state(drv, dev, idx,
-							       duration_ns, false);
+				if (drv->states[idx].target_residency_ns > avg_ns)
+					idx = teo_find_shallower_state(drv, dev,
+								       idx, avg_ns);
+			}
 		}
 	}
 
@@ -453,11 +450,11 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	    (drv->states[idx].exit_latency_ns > 100000ULL ||
 	     (drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP))) {
 		u64 span_ns = drv->states[idx].target_residency_ns >> 1;
-		int shallower = teo_find_shallower_state(drv, dev, idx, span_ns, true);
+		int shallower = teo_find_shallower_state(drv, dev, idx, span_ns);
 
 		if (shallower > 0 || duration_ns < (2ULL * NSEC_PER_MSEC)) {
 			idx = shallower;
-			duration_ns = min(duration_ns, span_ns);
+			duration_ns = span_ns;
 		}
 	}
 
@@ -467,8 +464,6 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	 */
 	if (((drv->states[idx].flags & CPUIDLE_FLAG_POLLING) ||
 	    duration_ns < TICK_NSEC) && !tick_nohz_tick_stopped()) {
-		u64 tick_ns = delta_tick > 0 ? (u64)delta_tick : 0;
-
 		*stop_tick = false;
 
 		/*
@@ -477,8 +472,8 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		 * till the closest timer including the tick, try to correct
 		 * that.
 		 */
-		if (idx > 0 && drv->states[idx].target_residency_ns > tick_ns)
-			idx = teo_find_shallower_state(drv, dev, idx, tick_ns, false);
+		if (idx > 0 && drv->states[idx].target_residency_ns > delta_tick)
+			idx = teo_find_shallower_state(drv, dev, idx, delta_tick);
 	}
 
 	return idx;
@@ -523,8 +518,6 @@ static int teo_enable_device(struct cpuidle_driver *drv,
 
 	for (i = 0; i < INTERVALS; i++)
 		cpu_data->intervals[i] = U64_MAX;
-
-	WRITE_ONCE(cpu_data->util_threshold, arch_scale_cpu_capacity(dev->cpu) >> 1);
 
 	return 0;
 }
