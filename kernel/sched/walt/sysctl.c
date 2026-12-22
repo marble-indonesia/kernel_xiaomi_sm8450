@@ -491,7 +491,7 @@ struct ctl_table input_boost_sysctls[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
-		.extra2		= SYSCTL_INT_MAX,
+		.extra2		= &three,
 	},
 	{
 		.procname	= "powerkey_input_boost_ms",
@@ -518,7 +518,7 @@ struct ctl_table input_boost_sysctls[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
-		.extra2		= SYSCTL_INT_MAX,
+		.extra2		= &three,
 	},
 	{ }
 };

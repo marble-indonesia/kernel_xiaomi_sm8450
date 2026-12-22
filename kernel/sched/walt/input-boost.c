@@ -52,7 +52,8 @@ static struct workqueue_struct *input_boost_wq;
 static struct work_struct input_boost_work;
 static struct work_struct powerkey_input_boost_work;
 
-static bool sched_boost_active;
+/* Only the ordered input workers change this vote. */
+static int input_sched_boost;
 
 static struct delayed_work input_boost_rem;
 static u64 last_input_time;
@@ -105,95 +106,73 @@ static void update_policy_online(void)
 	put_online_cpus();
 }
 
+/*
+ * WALT refcounts each mode. A zero request clears all clients, including
+ * Power HAL. Release the mode acquired, even if the sysctl has changed.
+ */
+static void set_input_sched_boost(int mode)
+{
+	int ret;
+
+	if (mode == input_sched_boost)
+		return;
+
+	if (input_sched_boost) {
+		ret = sched_set_boost(-input_sched_boost);
+		if (ret) {
+			pr_err("failed to release mode %d: %d\n",
+			       input_sched_boost, ret);
+			return;
+		}
+		input_sched_boost = NO_BOOST;
+	}
+
+	if (mode) {
+		ret = sched_set_boost(mode);
+		if (ret)
+			pr_err("failed to acquire mode %d: %d\n", mode, ret);
+		else
+			input_sched_boost = mode;
+	}
+}
+
 static void do_input_boost_rem(struct work_struct *work)
 {
-	unsigned int i, ret;
-	struct cpu_sync *i_sync_info;
+	unsigned int cpu;
 
-	/* Reset the input_boost_min for all CPUs in the system */
-	pr_debug("Resetting input boost min for all CPUs\n");
-	for_each_possible_cpu(i) {
-		i_sync_info = &per_cpu(sync_info, i);
-		i_sync_info->input_boost_min = 0;
-	}
+	for_each_possible_cpu(cpu)
+		per_cpu(sync_info, cpu).input_boost_min = 0;
 
-	/* Update policies for all online CPUs */
 	update_policy_online();
+	set_input_sched_boost(NO_BOOST);
+}
 
-	if (sched_boost_active) {
-		ret = sched_set_boost(0);
-		if (!ret)
-			pr_err("input-boost: sched boost disable failed\n");
-		sched_boost_active = false;
-	}
+static void apply_input_boost(const unsigned int *freq, int mode,
+			      unsigned int duration_ms)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		per_cpu(sync_info, cpu).input_boost_min = READ_ONCE(freq[cpu]);
+
+	update_policy_online();
+	set_input_sched_boost(mode);
+	mod_delayed_work(input_boost_wq, &input_boost_rem,
+			 msecs_to_jiffies(duration_ms));
 }
 
 static void do_input_boost(struct work_struct *work)
 {
-	unsigned int cpu, ret;
-	struct cpu_sync *i_sync_info;
-
-	cancel_delayed_work_sync(&input_boost_rem);
-	if (sched_boost_active) {
-		sched_set_boost(0);
-		sched_boost_active = false;
-	}
-
-	/* Set the input_boost_min for all CPUs in the system */
-	pr_debug("Setting input boost min for all CPUs\n");
-	for_each_possible_cpu(cpu) {
-		i_sync_info = &per_cpu(sync_info, cpu);
-		i_sync_info->input_boost_min = sysctl_input_boost_freq[cpu];
-	}
-
-	/* Update policies for all online CPUs */
-	update_policy_online();
-
-	/* Enable scheduler boost to migrate tasks to big cluster */
-	if (sysctl_sched_boost_on_input > 0) {
-		ret = sched_set_boost(sysctl_sched_boost_on_input);
-		if (ret)
-			pr_err("input-boost: sched boost enable failed\n");
-		else
-			sched_boost_active = true;
-	}
-
-	queue_delayed_work(input_boost_wq, &input_boost_rem,
-					msecs_to_jiffies(sysctl_input_boost_ms));
+	apply_input_boost(sysctl_input_boost_freq,
+			  READ_ONCE(sysctl_sched_boost_on_input),
+			  READ_ONCE(sysctl_input_boost_ms));
 }
 
 static void do_powerkey_input_boost(struct work_struct *work)
 {
-
-	unsigned int i, ret;
-	struct cpu_sync *i_sync_info;
-	cancel_delayed_work_sync(&input_boost_rem);
-	if (sched_boost_active) {
-		sched_set_boost(0);
-		sched_boost_active = false;
-	}
-
-	/* Set the powerkey_input_boost_min for all CPUs in the system */
-	pr_debug("Setting powerkey input boost min for all CPUs\n");
-	for (i = 0; i < 8; i++) {
-		i_sync_info = &per_cpu(sync_info, i);
-		i_sync_info->input_boost_min = sysctl_powerkey_input_boost_freq[i];
-	}
-
-	/* Update policies for all online CPUs */
-	update_policy_online();
-
-	/* Enable scheduler boost to migrate tasks to big cluster */
-	if (sysctl_powerkey_sched_boost_on_input) {
-		ret = sched_set_boost(sysctl_powerkey_sched_boost_on_input);
-		if (ret)
-			pr_err("input-boost: sched boost enable failed\n");
-		else
-			sched_boost_active = true;
-	}
-
-	queue_delayed_work(input_boost_wq, &input_boost_rem,
-					msecs_to_jiffies(sysctl_powerkey_input_boost_ms));
+	apply_input_boost(sysctl_powerkey_input_boost_freq,
+			  READ_ONCE(sysctl_powerkey_sched_boost_on_input),
+			  READ_ONCE(sysctl_powerkey_input_boost_ms));
 }
 
 static void inputboost_input_event(struct input_handle *handle,
@@ -333,7 +312,7 @@ int input_boost_init(void)
 	struct cpufreq_policy *policy;
 	struct freq_qos_request *req;
 
-	input_boost_wq = alloc_workqueue("inputboost_wq", WQ_HIGHPRI, 0);
+	input_boost_wq = alloc_ordered_workqueue("inputboost_wq", WQ_HIGHPRI);
 	if (!input_boost_wq)
 		return -EFAULT;
 
