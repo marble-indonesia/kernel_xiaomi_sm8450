@@ -1009,8 +1009,10 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 			/* Try get exclusive access under lock */
 			if (!skip_updated) {
 				skip_updated = true;
-				if (test_and_set_skip(cc, page, low_pfn))
+				if (test_and_set_skip(cc, page, low_pfn)) {
+					low_pfn = end_pfn;
 					goto isolate_abort;
+				}
 			}
 
 			/* Recheck PageLRU and PageCompound under lock */
@@ -1184,8 +1186,7 @@ static bool suitable_migration_source(struct compact_control *cc,
 	if (pageblock_skip_persistent(page))
 		return false;
 
-	if ((cc->mode != MIGRATE_ASYNC) || !cc->direct_compaction ||
-	    cc->ignore_block_suitable)
+	if (cc->ignore_block_suitable)
 		return true;
 
 	block_mt = get_pageblock_migratetype(page);
@@ -2663,7 +2664,7 @@ int sysctl_compact_memory;
  * aggressively the kernel should compact memory in the
  * background. It takes values in the range [0, 100].
  */
-unsigned int __read_mostly sysctl_compaction_proactiveness = 0;
+unsigned int __read_mostly sysctl_compaction_proactiveness = 10;
 
 int compaction_proactiveness_sysctl_handler(struct ctl_table *table, int write,
 		void *buffer, size_t *length, loff_t *ppos)
