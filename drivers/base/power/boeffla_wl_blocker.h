@@ -33,7 +33,12 @@
  * causing mobile data stalls ("connecting" / UDP game network freezes).
  */
 #define LIST_WL_DEFAULT \
-	"DIAG_WS;wlan_extscan_wl;wlan_pno_wl"
+	"DIAG_WS;diag_ws;diag_mdlog;" \
+	"qcom_cnss_diag;cnss_diag;wlan_logging_pkt_wake;wlan_extscan_wl;wlan_pno_wl;" \
+	"mtk_mdlogger;mdlogger_wakelock;" \
+	"btsdio_wl;bluetooth_timer;" \
+	"qcom_vad_wakelock;qcom-vad;" \
+	"mi_connect;mi_link;MiSmartHub;MiShare;AnalyticsCore;CloudService;FindDevice"
 /*
  * fpc_ttw_wl (fingerprint touch-to-wake) was added here to silence pocket
  * wakes, but it breaks the primary screen-off wake path on in-display
