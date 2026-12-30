@@ -43,6 +43,7 @@
 #include <linux/sysfs.h>
 #include <linux/device.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
@@ -62,26 +63,19 @@ static DEFINE_MUTEX(wl_blocker_lock);
 // internal functions
 /*****************************************/
 
-static int build_search_string(const char *list1, const char *list2)
+static DEFINE_MUTEX(wl_blocker_write_lock);
+
+static void build_search_string(const char *list1, const char *list2)
 {
-	struct wl_search_buf *next, *old;
-	size_t len = strlen(list1) + strlen(list2) + 4;
+	/* Serialize sysfs writers only; keep the wakeup hot path lockless
+	 * (zero deadlock risk) and publish the active flag after writing. */
+	scnprintf(list_wl_search, LENGTH_LIST_WL_SEARCH, ";%s;%s;", list1, list2);
+	smp_wmb();
 
-	next = kzalloc(sizeof(*next) + len, GFP_KERNEL);
-	if (!next)
-		return -ENOMEM;
-
-	next->dynamic = true;
-	scnprintf(next->buf, len, ";%s;%s;", list1, list2);
-
-	old = rcu_replace_pointer(wl_blocker_search, next,
-				  lockdep_is_held(&wl_blocker_lock));
+	/* Either list non-empty. The old strlen(search) > 5 test measured the
+	 * delimiter-wrapped string, so a short entry (";a;;") left the blocker
+	 * off and the write silently did nothing. */
 	WRITE_ONCE(wl_blocker_active, list1[0] || list2[0]);
-
-	if (old && old->dynamic)
-		kfree_rcu(old, rcu);
-
-	return 0;
 }
 
 
@@ -117,23 +111,11 @@ static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribu
 		return -EINVAL;
 
 	// store user configured wakelock list and rebuild search string
-	mutex_lock(&wl_blocker_lock);
-	{
-		char *tmp = kstrndup(buf, len, GFP_KERNEL);
-
-		if (!tmp) {
-			mutex_unlock(&wl_blocker_lock);
-			return -ENOMEM;
-		}
-		if (build_search_string(list_wl_default, tmp)) {
-			kfree(tmp);
-			mutex_unlock(&wl_blocker_lock);
-			return -ENOMEM;
-		}
-		memcpy(list_wl, tmp, len + 1);
-		kfree(tmp);
-	}
-	mutex_unlock(&wl_blocker_lock);
+	mutex_lock(&wl_blocker_write_lock);
+	memcpy(list_wl, buf, len);
+	list_wl[len] = '\0';
+	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_write_lock);
 
 	return n;
 }
@@ -167,23 +149,11 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 		return -EINVAL;
 
 	// store default, predefined wakelock list and rebuild search string
-	mutex_lock(&wl_blocker_lock);
-	{
-		char *tmp = kstrndup(buf, len, GFP_KERNEL);
-
-		if (!tmp) {
-			mutex_unlock(&wl_blocker_lock);
-			return -ENOMEM;
-		}
-		if (build_search_string(tmp, list_wl)) {
-			kfree(tmp);
-			mutex_unlock(&wl_blocker_lock);
-			return -ENOMEM;
-		}
-		memcpy(list_wl_default, tmp, len + 1);
-		kfree(tmp);
-	}
-	mutex_unlock(&wl_blocker_lock);
+	mutex_lock(&wl_blocker_write_lock);
+	memcpy(list_wl_default, buf, len);
+	list_wl_default[len] = '\0';
+	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_write_lock);
 
 	return n;
 }

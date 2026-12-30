@@ -649,6 +649,12 @@ static bool wl_blocker_listed(struct wakeup_source *ws)
 	if (!ws || !ws->name || !READ_ONCE(wl_blocker_active))
 		return false;
 
+	smp_rmb();
+
+	/* Whole ';'-delimited token. The search string is delimited at both
+	 * ends, so ";name;" matches the first and last entry too. A bare
+	 * substring test also blocked any name contained in a longer listed
+	 * entry -- unlisted blocks that no list edit could undo. */
 	length = strlen(ws->name);
 	if (length < 1 || (size_t)length + 3 > sizeof(needle))
 		return false;	/* over-long name: fail safe, do not block */
