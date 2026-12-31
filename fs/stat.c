@@ -239,7 +239,7 @@ static int vfs_statx(int dfd, const char __user *filename, int flags,
 	unsigned lookup_flags = 0;
 	int error;
 #ifdef CONFIG_KSU_SUSFS
-	struct filename *fname = NULL;
+	struct filename *fname __maybe_unused = NULL;
 #endif
 
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
