@@ -413,7 +413,7 @@ exit:
 }
 
 static u32 msm_cvp_map_user_persist_buf(struct msm_cvp_inst *inst,
-				struct cvp_buf_type *buf)
+				struct cvp_buf_type *buf, u64 ktid)
 {
 	u32 iova = 0;
 	struct msm_cvp_smem *smem = NULL;
@@ -437,6 +437,7 @@ static u32 msm_cvp_map_user_persist_buf(struct msm_cvp_inst *inst,
 	pbuf->size = buf->size;
 	pbuf->offset = buf->offset;
 	pbuf->ownership = CLIENT;
+	pbuf->ktid = ktid;
 
 	mutex_lock(&inst->persistbufs.lock);
 	list_add_tail(&pbuf->list, &inst->persistbufs.list);
@@ -665,11 +666,18 @@ int msm_cvp_map_user_persist(struct msm_cvp_inst *inst,
 			unsigned int offset, unsigned int buf_num)
 {
 	struct cvp_buf_type *buf;
+	struct cvp_hfi_cmd_session_hdr *cmd_hdr;
 	int i;
 	u32 iova;
+	u64 ktid;
 
 	if (!offset || !buf_num)
 		return 0;
+
+	cmd_hdr = (struct cvp_hfi_cmd_session_hdr *)in_pkt;
+	ktid = atomic64_inc_return(&inst->core->kernel_trans_id);
+	ktid &= (FENCE_BIT - 1);
+	cmd_hdr->client_data.kdata = ktid;
 
 	for (i = 0; i < buf_num; i++) {
 		buf = (struct cvp_buf_type *)&in_pkt->pkt_data[offset];
@@ -678,7 +686,7 @@ int msm_cvp_map_user_persist(struct msm_cvp_inst *inst,
 		if (buf->fd < 0 || !buf->size)
 			continue;
 
-		iova = msm_cvp_map_user_persist_buf(inst, buf);
+		iova = msm_cvp_map_user_persist_buf(inst, buf, ktid);
 		if (!iova) {
 			dprintk(CVP_ERR,
 				"%s: buf %d register failed.\n",
@@ -962,4 +970,3 @@ int cvp_release_arp_buffers(struct msm_cvp_inst *inst)
 	mutex_unlock(&inst->persistbufs.lock);
 	return rc;
 }
-

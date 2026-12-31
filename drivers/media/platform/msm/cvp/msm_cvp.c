@@ -8,6 +8,7 @@
 #include "cvp_hfi.h"
 #include "cvp_core_hfi.h"
 #include "msm_cvp_buf.h"
+#include <linux/slab.h>
 
 struct cvp_power_level {
 	unsigned long core_sum;
@@ -203,9 +204,12 @@ static int msm_cvp_session_process_hfi(
 {
 	int pkt_idx, pkt_type, rc = 0;
 	struct cvp_hfi_device *hdev;
-	unsigned int offset, buf_num, signal;
+	unsigned int offset, buf_num, signal, fd_offset, i;
 	struct cvp_session_queue *sq;
 	struct msm_cvp_inst *s;
+	struct cvp_buf_type *buf;
+	int *fd_arr = NULL;
+	bool persist_mapped = false;
 
 	if (!inst || !inst->core || !in_pkt) {
 		dprintk(CVP_ERR, "%s: invalid params\n", __func__);
@@ -253,12 +257,29 @@ static int msm_cvp_session_process_hfi(
 	}
 	pkt_type = in_pkt->pkt_data[1];
 	if (pkt_type == HFI_CMD_SESSION_CVP_SET_PERSIST_BUFFERS ||
-		pkt_type == HFI_CMD_SESSION_CVP_SET_MODEL_BUFFERS)
+		pkt_type == HFI_CMD_SESSION_CVP_SET_MODEL_BUFFERS) {
+		if (offset && buf_num) {
+			fd_arr = kcalloc(buf_num, sizeof(*fd_arr), GFP_KERNEL);
+			if (!fd_arr) {
+				rc = -ENOMEM;
+				goto exit;
+			}
+
+			fd_offset = offset;
+			for (i = 0; i < buf_num; i++) {
+				buf = (struct cvp_buf_type *)
+					&in_pkt->pkt_data[fd_offset];
+				fd_arr[i] = buf->fd;
+				fd_offset += sizeof(*buf) >> 2;
+			}
+		}
 		rc = msm_cvp_map_user_persist(inst, in_pkt, offset, buf_num);
-	else if (pkt_type == HFI_CMD_SESSION_CVP_RELEASE_PERSIST_BUFFERS)
+		persist_mapped = offset && buf_num && !rc;
+	} else if (pkt_type == HFI_CMD_SESSION_CVP_RELEASE_PERSIST_BUFFERS) {
 		rc = msm_cvp_mark_user_persist(inst, in_pkt, offset, buf_num);
-	else
+	} else {
 		rc = msm_cvp_map_frame(inst, in_pkt, offset, buf_num);
+	}
 
 	if (rc)
 		goto exit;
@@ -268,6 +289,20 @@ static int msm_cvp_session_process_hfi(
 		dprintk(CVP_ERR,
 			"%s: Failed in call_hfi_op %d, %x\n",
 			__func__, in_pkt->pkt_data[0], in_pkt->pkt_data[1]);
+		if (persist_mapped) {
+			fd_offset = offset;
+			for (i = 0; i < buf_num; i++) {
+				buf = (struct cvp_buf_type *)
+					&in_pkt->pkt_data[fd_offset];
+				buf->fd = fd_arr[i];
+				fd_offset += sizeof(*buf) >> 2;
+			}
+			if (msm_cvp_unmap_user_persist(inst, in_pkt,
+					offset, buf_num))
+				dprintk(CVP_WARN,
+					"%s: failed to rollback persist mapping\n",
+					__func__);
+		}
 		goto exit;
 	}
 
@@ -289,6 +324,7 @@ static int msm_cvp_session_process_hfi(
 	}
 exit:
 	inst->cur_cmd_type = 0;
+	kfree(fd_arr);
 	cvp_put_inst(inst);
 	return rc;
 }
