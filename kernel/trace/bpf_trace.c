@@ -17,6 +17,8 @@
 #include <linux/error-injection.h>
 #include <linux/btf_ids.h>
 #include <linux/cpufreq.h>
+__weak bool vorpal_is_gaming_mode(void) { return false; }
+
 
 #include <uapi/linux/bpf.h>
 #include <uapi/linux/btf.h>
