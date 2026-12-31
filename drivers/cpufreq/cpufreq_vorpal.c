@@ -67,7 +67,6 @@ static inline unsigned long sched_cpu_util(int cpu)
 	return schedutil_cpu_util(cpu, 0, 0, 0, 0);
 }
 
-#endif
 
 /* Daily profile (gaming_mode=0) */
 #define RFX_LITTLE_RATE_US		2000
