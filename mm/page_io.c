@@ -29,7 +29,15 @@
 #include <linux/sched/topology.h>
 #include <trace/hooks/mm.h>
 
-extern struct kcompress_t kcompress_data[MAX_NUMNODES];
+#include <linux/kfifo.h>
+
+struct kcompress_t {
+	struct task_struct *kcompressd;
+	wait_queue_head_t kcompressd_wait;
+	struct kfifo kcompress_fifo;
+};
+
+struct kcompress_t kcompress_data[MAX_NUMNODES];
 
 static struct bio *get_swap_bio(gfp_t gfp_flags,
 				struct page *page, bio_end_io_t end_io)
