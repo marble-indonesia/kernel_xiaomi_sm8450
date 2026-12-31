@@ -173,6 +173,10 @@ struct scan_control {
 
 	/* for recording the reclaimed slab by now */
 	struct reclaim_state reclaim_state;
+
+	unsigned int clean_below_low:1;
+	unsigned int clean_below_min:1;
+	unsigned int anon_below_min:1;
 };
 
 #ifdef ARCH_HAS_PREFETCHW
